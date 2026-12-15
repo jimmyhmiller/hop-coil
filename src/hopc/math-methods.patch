@@ -1,0 +1,16 @@
+--- a/js2scheme/scheme-math.scm
++++ b/js2scheme/scheme-math.scm
+@@ -69,6 +69,13 @@
+       (when (isa? field J2SString)
+ 	 (with-access::J2SString field (val)
+ 	    (cond
++               ;; Keep the receiver and method lookup ahead of every
++               ;; argument. A reassigned function or accessor is observable,
++               ;; including when an argument itself changes Math.
++               ((and (context-get conf :scheme-host)
++                     (member val '("abs" "ceil" "round" "random" "cos" "sin"
++                                   "acos" "asin" "atan2" "sign" "pow")))
++                #f)
+ 	       ((string=? val "abs")
+ 		(when (=fx (length args) 1)
+ 		   (cast-math

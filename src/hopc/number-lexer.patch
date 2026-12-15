@@ -1,0 +1,162 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -147,7 +147,11 @@
+ 	  (bom_utf16_le "\xff\xfe")
+ 	  (bom_utf16_be "\xfe\xff")
+ 	  (lt (in #a013 #\Newline))
+-	  (odigit (in "07"))
++	  (odigit (in ("07")))
++          (decimal_digits (: digit (* (: (? #\_) digit))))
++          (binary_digits (: (in "01") (* (: (? #\_) (in "01")))))
++          (octal_digits (: odigit (* (: (? #\_) odigit))))
++          (hex_digits (: xdigit (* (: (? #\_) xdigit))))
+ 	  (nonzero_digit (in ("19")))
+ 	  (e2 (or (: "\xe2" (out "\x80")) (: "\xe2\x80" (out "\xa8\xa9"))))
+           ;; Complete UTF-8 scalars except ECMAScript whitespace and
+@@ -191,16 +195,6 @@
+ 	  (string_char_dquote (or #\" string_char))
+ 	  lang conf)
+ 
+-      (define (octalllong n::llong)
+-       (let loop ((power #l1)
+-		  (n n)
+-		  (res #l0))
+-	  (if (=llong n #l0)
+-	      res
+-	      (loop (*llong power #l8)
+-		 (/llong n #l8)
+-		 (+llong (*llong (modulollong n #l8) power) res)))))
+-      
+       ((+ blank_no_lt)
+        (ignore))
+ 
+@@ -274,72 +268,47 @@
+ 		      ((>=fx len 18) (the-flonum))
+ 		      (else (js-string->number (the-string))))))
+ 	  (token 'NUMBER val len)))
+-      ((: (+ #\0) (in ("17")) (* (in ("07"))))
+-       ;; integer constant
+-       (let* ((len (the-length))
+-	      (str (the-substring 2 len))
+-	      (val (if (>=fx len 18)
+-		       (let ((o (octalllong (string->llong str 8))))
+-			  (if (>llong o (bit-lshllong #l1 29))
+-			      (llong->bignum o)
+-			      (llong->fixnum o)))
+-		       (js-string->number (the-string) 8))))
+-	  (token 'OCTALNUMBER val len)))
+-      ((: "0o" (in ("17")) (* (in ("07"))))
+-       ;; integer constant
+-       (let* ((len (the-length))
+-	      (str (the-substring 2 len))
+-	      (val (if (>=fx len 18)
+-		       (let ((o (octalllong (string->llong str 8))))
+-			  (if (>llong o (bit-lshllong #l1 29))
+-			      (llong->bignum o)
+-			      (llong->fixnum o)))
+-		       (js-string->number str 8))))
+-	  (token 'NUMBER val len)))
+-      ((: (+ digit) (: (in #\e #\E) #\- (+ digit)))
+-       ;; floating-point constant
+-       (token 'NUMBER (js-string->number (the-string)) (the-length)))
+-      ((: (or (: (+ digit) #\. (* digit)) (: #\. (+ digit)))
+-	  (? (: (in #\e #\E) (? (in #\- #\+)) (+ digit))))
+-       (token 'NUMBER (js-string->number (the-string)) (the-length)))
+-      ((: (+ digit) (: (in #\e #\E) (? #\+) (+ digit)))
+-       ;; a bigint
+-       (let* ((s (the-string))
+-	      (i (string-index s "eE"))
+-	      (base (string->bignum (substring s 0 i)))
+-	      (rest (string->bignum
+-		       (if (char=? (string-ref s (+fx i 1)) #\+)
+-			   (substring s (+fx i 2))
+-			   (substring s (+fx i 1)))))
+-	      (flo (bignum->flonum (*bx base (exptbx #z10 rest)))))
+-	  (token 'NUMBER
+-	     (if (and (integer? flo)
+-		      (<fl flo (fixnum->flonum (-fx (bit-lsh 1 29) 1)))
+-		      (>=fl flo (negfl (fixnum->flonum (bit-lsh 1 29)))))
+-		 ;; could be more precise
+-		 (flonum->fixnum flo)
+-		 flo)
+-	     (the-length))))
+-      ((: (uncase "0x") (+ xdigit))
+-       (token 'NUMBER (js-string->number (the-substring 2 (the-length)) 16)
+-	  (the-length)))
+-      ((: (uncase "0b") (+ (or #\0 #\1)))
+-       (token 'NUMBER (js-string->number (the-substring 2 (the-length)) 2)
+-	  (the-length)))
+-      ((: (uncase "0o") (+ odigit))
+-       (token 'NUMBER (js-string->number (the-substring 2 (the-length)) 8)
+-	  (the-length)))
+-
+-      ;; bigint
+-      ((: (? #\-) (+ digit) #\n)
+-       (token 'BIGINT
+-	  (string->bignum (the-substring 0 (-fx (the-length) 1)) 10)
+-	  (the-length)))
+-      ((: "0x" (+ xdigit) #\n)
+-       (token 'BIGINT
+-	  (string->bignum (the-substring 2 (-fx (the-length) 1)) 16)
+-	  (the-length)))
+-      
++      ;; Legacy leading-zero integers are octal unless they include
++      ;; 8 or 9. Preserve the token's strict-mode restriction either way.
++      ((: #\0 (+ odigit))
++       (token 'OCTALNUMBER (js-string->number (the-string) 8) (the-length)))
++      ((: #\0 (* odigit) (in "89") (* digit))
++       (token 'OCTALNUMBER (js-string->number (the-string) 10) (the-length)))
++      ;; Numeric separators are part of the token (and its source
++      ;; extent) but not of the value. Require a digit on either side.
++      ((: nonzero_digit (* digit) #\_ decimal_digits)
++       (token 'NUMBER (js-string->number (numeric-digits (the-string))) (the-length)))
++      ((: (or (: decimal_digits #\. (? decimal_digits)) (: #\. decimal_digits))
++          (? (: (in #\e #\E) (? (in #\- #\+)) decimal_digits)))
++       (token 'NUMBER (string->real (numeric-digits (the-string))) (the-length)))
++      ((: decimal_digits (in #\e #\E) (? (in #\- #\+)) decimal_digits)
++       ;; Parse exponents directly as binary64. Computing an intermediate
++       ;; bignum can consume unbounded memory and truncate significant bits.
++       (token 'NUMBER (string->real (numeric-digits (the-string))) (the-length)))
++      ((: (uncase "0x") hex_digits)
++       (token 'NUMBER (js-string->number (numeric-digits (the-substring 2 (the-length))) 16)
++          (the-length)))
++      ((: (uncase "0b") binary_digits)
++       (token 'NUMBER (js-string->number (numeric-digits (the-substring 2 (the-length))) 2)
++          (the-length)))
++      ((: (uncase "0o") octal_digits)
++       (token 'NUMBER (js-string->number (numeric-digits (the-substring 2 (the-length))) 8)
++          (the-length)))
++
++      ;; A minus sign is a separate operator, including in 1n-2n.
++      ((: decimal_digits #\n)
++       (token 'BIGINT (string->bignum (numeric-digits (the-substring 0 (-fx (the-length) 1))) 10)
++          (the-length)))
++      ((: (uncase "0x") hex_digits #\n)
++       (token 'BIGINT (string->bignum (numeric-digits (the-substring 2 (-fx (the-length) 1))) 16)
++          (the-length)))
++      ((: (uncase "0o") octal_digits #\n)
++       (token 'BIGINT (string->bignum (numeric-digits (the-substring 2 (-fx (the-length) 1))) 8)
++          (the-length)))
++      ((: (uncase "0b") binary_digits #\n)
++       (token 'BIGINT (string->bignum (numeric-digits (the-substring 2 (-fx (the-length) 1))) 2)
++          (the-length)))
++
+       (#\{ (token 'LBRACE #\{ 1))
+       (#\} (token 'RBRACE #\} 1))
+       (#\( (token 'LPAREN #\( 1))
+@@ -803,8 +772,12 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    js-string->number ...                                            */
+ ;*---------------------------------------------------------------------*/
++(define (numeric-digits str)
++   (if (string-index str #\_) (pregexp-replace* "_" str "") str))
++
+ (define (js-string->number str #!optional (radix 10))
+    (let ((n (string->number str radix)))
+-      (if (bignum? n)
+-	  (bignum->flonum n)
+-	  n)))
++      (cond
++         ((bignum? n) (string->real (bignum->string n)))
++         ((and (fixnum? n) (>fx n 9007199254740991)) (fixnum->flonum n))
++         (else n))))

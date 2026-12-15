@@ -1,0 +1,113 @@
+--- a/js2scheme/letopt.scm
++++ b/js2scheme/letopt.scm
+@@ -56,10 +56,12 @@
+ (define (j2s-letopt this args)
+    (when (isa? this J2SProgram)
+       (with-access::J2SProgram this (nodes headers decls)
+-	 ;; statement optimization
+-	 (for-each (lambda (o) (j2s-update-ref! (j2s-letopt! o))) headers)
++	 ;; split-letblock! can return a new enclosing block containing
++	 ;; statements moved before the first declaration. Retain the
++	 ;; replacement at the root, as the walker does for child nodes.
++	 (map! (lambda (o) (j2s-update-ref! (j2s-letopt! o))) headers)
+ 	 (for-each (lambda (o) (j2s-update-ref! (j2s-letopt! o))) decls)
+-	 (for-each (lambda (o) (j2s-update-ref! (j2s-letopt! o))) nodes)
++	 (map! (lambda (o) (j2s-update-ref! (j2s-letopt! o))) nodes)
+ 	 ;; toplevel let optimization
+ 	 (let ((lets '())
+ 	       (vars '()))
+@@ -77,7 +79,15 @@
+ 	       ;; this modifies nodes in place
+ 	       (set! nodes
+ 		  (map! j2s-update-ref!
+-		     (j2s-toplevel-letopt! nodes (reverse! lets) vars)))))
++		     (j2s-toplevel-letopt! nodes (reverse! lets) vars
++                        (config-get args :scheme-host))))
++               ;; A closure can run before a later global binding is
++               ;; initialized even if the call does not mention it.
++               (when (config-get args :scheme-host)
++                  (for-each (lambda (d)
++                               (when (and (j2s-let? d) (not (j2s-let-opt? d)))
++                                  (decl-usage-add! d 'uninit)))
++                     decls))))
+ 	 ;; optimize global variable literals
+ 	 (when (config-get args :optim-literals #f)
+ 	    (when (>= (config-get args :verbose 0) 4)
+@@ -455,7 +465,11 @@
+ 			  used)))
+ 	    (trace-item "used=" (j2s-dump-decls used))
+ 	    (trace-item "unopt=" (j2s-dump-decls unopt))
+-	    (pair? unopt))))
++	    (or (pair? unopt)
++                       ;; The implicit write on the LHS initializes the
++                       ;; binding. An eager read on the RHS precedes it.
++                       (and (not (fun-init? init))
++                            (memq (init-decl init) (get-ref-decls init decls)))))))
+    
+    ;; the main optimization loop
+    (with-trace 'j2s-letopt "tail-let!"
+@@ -488,7 +502,8 @@
+ 			    ((memq binder '(let-opt let-forin))
+ 			    ;; already optimized by previous stages
+ 			     decl)
+-			    ((used-before-init? decl inits rests)
++			    ((or (decl-usage-has? decl '(uninit))
++                                 (used-before-init? decl inits rests))
+ 			     ;; potentially used before initialized
+ 			     (mark-decl-noopt! decl))
+ 			    (else
+@@ -648,7 +663,19 @@
+ ;*    -------------------------------------------------------------    */
+ ;*    Optimize toplevel let declarations.                              */
+ ;*---------------------------------------------------------------------*/
+-(define (j2s-toplevel-letopt! nodes::pair-nil decls::pair-nil vars::pair-nil)
++(define (j2s-toplevel-letopt! nodes::pair-nil decls::pair-nil vars::pair-nil host?)
++   ;; Initializers cannot be moved across a call, getter, or coercion.
++   ;; Only lift an initial sequence that cannot observe a later binding.
++   (define (passive? expr)
++      (cond
++         ((isa? expr J2SArray)
++          (with-access::J2SArray expr (exprs) (every passive? exprs)))
++         ((isa? expr J2SObjInit)
++          (with-access::J2SObjInit expr (inits) (every passive? inits)))
++         ((isa? expr J2SDataPropertyInit)
++          (with-access::J2SDataPropertyInit expr (name val)
++             (and (isa? name J2SString) (passive? val))))
++         (else (or (isa? expr J2SLiteral) (isa? expr J2SFun)))))
+    
+    (define (remove-disabled!::pair-nil decls::pair-nil disabled::pair-nil)
+       (for-each (lambda (d)
+@@ -735,7 +762,7 @@
+ 		       (let ((used (get-used-decls rhs (append decls vars)))
+ 			     (init (car inits)))
+ 			  (cond
+-			     ((or head (liftable? rhs))
++			     ((if host? (and head (passive? rhs)) (or head (liftable? rhs)))
+ 			      ;; optimize this binding but keep tracks
+ 			      (let ((decl (init-decl init)))
+ 				 (with-access::J2SInit init (rsh)
+@@ -747,8 +774,8 @@
+ 						    (loc loc)
+ 						    (expr init))))
+ 				    (liip (cdr inits) ndecls
+-				       deps res (and head (liftable? rhs))))))
+-			     ((isa? rhs J2SFun)
++				       deps res (and head (or host? (liftable? rhs)))))))
++			     ((and (not host?) (isa? rhs J2SFun))
+ 			      ;; optimize this binding but keep tracks
+ 			      ;; of its dependencies
+ 			      (let ((decl (init-decl init)))
+@@ -785,7 +812,12 @@
+ 		(if (null? used)
+ 		    ;; harmless statement, ignore it
+ 		    (loop (cdr n) decls deps (cons (car n) res)
+-		       (when head (nop? (car n))))
++		       (when head
++                          (if host?
++                              (or (isa? (car n) J2SNop)
++                                  (and (isa? (car n) J2SStmtExpr)
++                                     (with-access::J2SStmtExpr (car n) (expr) (passive? expr))))
++                              (nop? (car n)))))
+ 		    ;; disable optimization for recursively used decls
+ 		    (let ((disabled (get-used-deps used deps)))
+ 		       (loop (cdr n)

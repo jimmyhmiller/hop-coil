@@ -1,0 +1,13 @@
+--- a/js2scheme/utils.scm
++++ b/js2scheme/utils.scm
+@@ -189,7 +189,9 @@
+ ;*    this? ::J2SThis ...                                              */
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (use-this? this::J2SFun res)
+-   #f)
++   ;; An arrow reads the enclosing receiver, including through
++   ;; another arrow. An ordinary nested function starts a new scope.
++   (when (isa? this J2SArrow) (call-default-walker)))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-expression-src ...                                           */

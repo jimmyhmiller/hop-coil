@@ -1,0 +1,109 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -68,12 +68,92 @@
+ ;*    -------------------------------------------------------------    */
+ ;*    Warning, headers are not scanned for variable resolution!        */
+ ;*---------------------------------------------------------------------*/
++;; In a script a var binding is a property of the global object. When
++;; that object is observable, references through properties and through
++;; lexical names must see the same writes. Resolve shadows first, then
++;; make references to these particular declarations dynamic. In
++;; particular a var used only as this.x must survive dead-code removal.
++(define (script-bindings! program::J2SProgram vars)
++   (let ((bindings (make-hashtable)))
++      (define (script-var? d)
++         (and (isa? d J2SDecl)
++              (not (isa? d J2SDeclExtern))
++              (with-access::J2SDecl d (scope)
++                 (eq? scope '%scope))))
++      (define (declare d)
++         (with-access::J2SDecl d (id loc)
++            (hashtable-put! bindings d id)
++            ;; The property can be called with arbitrary values, even
++            ;; when no lexical reference to the declaration survives.
++            (when (isa? d J2SDeclFun)
++               (with-access::J2SDeclFun d (val)
++                  (when (isa? val J2SFun)
++                     (with-access::J2SFun val (params)
++                        (for-each (lambda (p)
++                                     (with-access::J2SDecl p (itype)
++                                        (set! itype 'any)))
++                           params)))))
++            (instantiate::J2SStmtExpr
++               (loc loc)
++               (expr (if (isa? d J2SDeclFun)
++                         ;; Keep the hoisted closure alive. Subsequent
++                         ;; calls must load the current global property.
++                         (instantiate::J2SPragma
++                            (loc loc)
++                            (vars '(value))
++                            (vals (list (instantiate::J2SRef (loc loc) (decl d))))
++                            (expr (list 'js-host-global-function (symbol->string id) 'value)))
++                         (instantiate::J2SPragma
++                            (loc loc)
++                            (expr (list 'js-host-global-var (symbol->string id)))))))))
++      (with-access::J2SProgram program (nodes decls)
++         (let* ((ds (filter script-var? vars))
++                (prologue (map declare ds)))
++            (set! decls (filter (lambda (d)
++                                   (or (not (hashtable-get bindings d))
++                                       (isa? d J2SDeclFun)))
++                           decls))
++            (for-each (lambda (d) (script-refs! d bindings)) decls)
++            (set! nodes (append prologue
++                           (map! (lambda (n) (script-refs! n bindings)) nodes)))))))
++
++(define-walk-method (script-refs! this::J2SNode bindings)
++   (call-default-walker))
++
++(define-walk-method (script-refs! this::J2SRef bindings)
++   (with-access::J2SRef this (loc decl)
++      ;; Writable externs also live on the observable global object.
++      ;; Hop's module-local bindings are independent of that object.
++      (let ((id (or (hashtable-get bindings decl)
++                    (and (isa? decl J2SDeclExtern)
++                         (with-access::J2SDeclExtern decl (id scope bind writable)
++                            (and bind writable (eq? scope '%scope)
++                                 (not (memq id '(module exports)))
++                                 id))))))
++         (if id
++             (instantiate::J2SUnresolvedRef (loc loc) (id id))
++             this))))
++
++(define-walk-method (script-refs! this::J2SInit bindings)
++   (with-access::J2SInit this (loc lhs rhs)
++      (if (and (isa? lhs J2SRef)
++               (with-access::J2SRef lhs (decl) (hashtable-get bindings decl)))
++          (instantiate::J2SAssig
++             (loc loc)
++             (lhs (script-refs! lhs bindings))
++             (rhs (script-refs! rhs bindings)))
++          (call-default-walker))))
++
+ (define (j2s-symbol this conf)
+    (when (isa? this J2SProgram)
+       (with-access::J2SProgram this (nodes loc mode headers decls types)
+ 	 ;; filters out double definitions
+ 	 (set! nodes (decl-cleanup-duplicate! nodes))
+-	 (let* ((%this (instantiate::J2SDecl
++	 (let* ((sources (make-cell (if (config-get conf :scheme-host)
++                                        (indirect-sources nodes) '())))
++                (conf (cons* :scheme-eval-sources sources
++                             :scheme-eval-inputs (make-hashtable) conf))
++                (%this (instantiate::J2SDecl
+ 			  (loc loc)
+ 			  (vtype 'object)
+ 			  (id 'this)
+@@ -112,6 +192,11 @@
+ 		  (map! (lambda (o)
+ 			   (resolve! o env mode '() '() genv 'plain conf))
+ 		     nodes))
+-	       (when (config-get conf :commonjs-export #f)
++               (when (pair? (cell-ref sources))
++                  (set! nodes (append (indirect-registrations sources env genv conf) nodes)))
++	       (when (and (config-get conf :scheme-host)
++                          (config-get conf :scheme-globals))
++                  (script-bindings! this vdecls))
++               (when (config-get conf :commonjs-export #f)
+ 		  (commonjs-export this (find-decl 'module env)))
+ 	       (resolve-type this env conf)

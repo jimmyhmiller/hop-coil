@@ -1,0 +1,32 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1068,6 +1068,17 @@
+ 	       (cond
+ 		  ((not met)
+ 		   #f)
++		  ((and (context-get ctx :scheme-host)
++                        (or (symbol? met)
++                            (member (builtin-method-jsname m)
++                               '("setMinutes" "setUTCMinutes" "call" "apply" "match" "replace")))
++                        (not (isa? obj J2SSuper)))
++                   ;; The method can be replaced or have a getter. Keep
++                   ;; lookup before argument effects and retain the exact
++                   ;; argument count for the Scheme host's guarded call.
++                   `(js-host-method ,(j2s-scheme obj mode return ctx)
++                       ,(builtin-method-jsname m)
++                       ,@(map (lambda (a) (j2s-scheme a mode return ctx)) args)))
+ 		  ((symbol? met)
+ 		   ;; builtin simple
+ 		   (with-tmp-args args mode return ctx
+@@ -1408,7 +1419,10 @@
+ 	 (with-access::J2SAccess fun (loc obj field (acache cache) (acspecs cspecs))
+ 	    (let loop ((obj obj))
+ 	       (cond
+-		  ((call-builtin-method obj field args ccache ccspecs)
++		  ((and (context-get ctx :scheme-host) (isa? obj J2SSuper))
++                   ;; A builtin on the base still needs the actual receiver.
++                   (call-super-method fun args obj))
++                  ((call-builtin-method obj field args ccache ccspecs)
+ 		   =>
+ 		   (lambda (sexp) sexp))
+ 		  ((isa? obj J2SGlobalRef)

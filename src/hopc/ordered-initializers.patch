@@ -1,0 +1,35 @@
+--- a/js2scheme/letopt.scm
++++ b/js2scheme/letopt.scm
+@@ -516,20 +516,18 @@
+ 				      (J2SInit (J2SRef decl)
+ 					 (J2SUndefined)))))))))
+ 		   (loop (cdr inodes)))
+-		  ((not (decl-maybe-opt? (init-decl (car inodes))))
+-		   (trace-item "no-opt="
+-		      (j2s-dump-decls (init-decl (car inodes))))
+-		   ;; already invalidated variables
+-		   (loop (cdr inodes)))
+-		  ((duplicate-init? (car inodes))
+-		   (trace-item "dup=" (j2s-dump-decls (init-decl (car inodes))))
+-		   (mark-decl-noopt! (init-decl (car inodes)))
+-		   (loop (cdr inodes)))
+-		  ((init-unopt? (car inodes) decls)
+-		   ;; the init expression cannot be optimized
+-		   (let ((decl (init-decl (car inodes))))
+-		      (mark-decl-noopt! decl)
+-		      (loop (cdr inodes))))
++                  ((or (not (decl-maybe-opt? (init-decl (car inodes))))
++                       (duplicate-init? (car inodes))
++                       (init-unopt? (car inodes) decls))
++                   ;; Optimized initializers run together before the
++                   ;; remaining statements. Once an initializer must
++                   ;; stay in the body, lifting any subsequent one past
++                   ;; it can reorder effects or expose a binding early
++                   ;; through a callback. Only lift a contiguous prefix.
++                   (for-each (lambda (init)
++                                (mark-decl-noopt! (init-decl init)))
++                      inodes)
++                   (optimize-tail-letblock! this resnode inits rests))
+ 		  (else
+ 		   (let ((decl (init-decl (car inodes))))
+ 		      (trace-item "regular=" (j2s-dump-decls decl))

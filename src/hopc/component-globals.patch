@@ -1,0 +1,52 @@
+--- a/js2scheme/header.scm
++++ b/js2scheme/header.scm
+@@ -59,24 +59,31 @@
+ 	      (type 'unknown) (hidden-class #t)
+ 	      (scope '%scope) (raise-on-write #f)
+ 	      (sweepable 'scheme))
+-      (instantiate::J2SDeclExtern
+-	 (loc loc)
+-	 (id js)
+-	 (writable writable)
+-	 (sweepable sweepable)
+-	 (usage (usage '()))
+-	 (scope scope)
+-	 (bind bind)
+-	 (itype type)
+-	 (binder 'let-opt)
+-	 (hidden-class hidden-class)
+-	 (raise-on-write raise-on-write)
+-	 (val (if (isa? expr J2SNode)
+-		  expr
+-		  (instantiate::J2SPragma
+-		     (type type)
+-		     (loc loc)
+-		     (expr expr))))))
++      ;; A bundle component has no surrounding Node module. CommonJS
++      ;; bindings belong to the explicit module wrapper, and bootstrap
++      ;; code may install or replace globals after registration.
++      (if (and (config-get conf :scheme-component)
++               (memq js '(module exports require console __filename
++                            __dirname process global Worker URL)))
++          (js-def js #t)
++          (instantiate::J2SDeclExtern
++    	 (loc loc)
++    	 (id js)
++    	 (writable writable)
++    	 (sweepable sweepable)
++    	 (usage (usage '()))
++    	 (scope scope)
++    	 (bind bind)
++    	 (itype type)
++    	 (binder 'let-opt)
++    	 (hidden-class hidden-class)
++    	 (raise-on-write raise-on-write)
++    	 (val (if (isa? expr J2SNode)
++    		  expr
++    		  (instantiate::J2SPragma
++    		     (type type)
++    		     (loc loc)
++    		     (expr expr)))))))
+ 
+    (define (js-def js writable #!key (type 'unknown) (scope 'unbound))
+       (instantiate::J2SDecl

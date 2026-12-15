@@ -1,0 +1,155 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -527,15 +527,22 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-scheme ::J2SWithRef ...                                      */
+ ;*---------------------------------------------------------------------*/
++(define (j2s-with-has? loc key base ctx)
++   (if (context-get ctx :scheme-host)
++       `(js-host-with-has ,base ,key)
++       (j2s-in? loc key base ctx)))
++
+ (define-method (j2s-scheme this::J2SWithRef mode return ctx)
+    (with-access::J2SWithRef this (id withs expr loc)
+       (epairify loc
+ 	 (let loop ((withs withs))
+ 	    (if (null? withs)
+ 		(j2s-scheme expr mode return ctx)
+-		`(if ,(j2s-in? loc (& id (context-program ctx)) (car withs) ctx)
+-		     ,(j2s-get loc (car withs) #f 'object
+-			 (& id (context-program ctx)) 'string 'any ctx #f)
++		`(if ,(j2s-with-has? loc (& id (context-program ctx)) (car withs) ctx)
++		      ,(if (context-get ctx :scheme-host)
++                                   `(js-host-with-get ,(car withs) ,(& id (context-program ctx)) ,(strict-mode? mode))
++                                   (j2s-get loc (car withs) #f 'object
++			 (& id (context-program ctx)) 'string 'any ctx #f))
+ 		     ,(loop (cdr withs))))))))
+ 
+ ;*---------------------------------------------------------------------*/
+@@ -1630,14 +1637,16 @@
+ 		   (let liip ((withs withs))
+ 		      (if (null? withs)
+ 			  (loop expr)
+-			  `(if ,(j2s-in? loc
++			  `(if ,(j2s-with-has? loc
+ 				   (& id (context-program ctx)) (car withs) ctx)
+-			       ,(j2s-put! loc (car withs) #f
++			        ,(if (context-get ctx :scheme-host)
++                                   `(js-host-with-set ,(car withs) ,(& id (context-program ctx)) ,name ,(strict-mode? mode))
++                                   (j2s-put! loc (car withs) #f
+ 				   'object
+ 				   (& id (context-program ctx)) 'propname
+ 				   name 'any #f ctx #t
+ 				   :optim #f
+-				   :cachefun #f)
++				   :cachefun #f))
+ 			       ,(liip (cdr withs))))))))
+ 	    ((isa? lhs J2SKontRef)
+ 	     (with-access::J2SKontRef lhs (index gen loc)
+@@ -1872,13 +1881,15 @@
+ 		   (let liip ((withs withs))
+ 		      (if (null? withs)
+ 			  (loop expr rhs)
+-			  `(if ,(j2s-in? loc
++			  `(if ,(j2s-with-has? loc
+ 				   (& id (context-program ctx)) (car withs) ctx)
+-			       ,(j2s-put! loc (car withs) #f 'object
++			        ,(if (context-get ctx :scheme-host)
++                                   `(js-host-with-set ,(car withs) ,(& id (context-program ctx)) ,(j2s-scheme rhs mode return ctx) ,(strict-mode? mode))
++                                   (j2s-put! loc (car withs) #f 'object
+ 				   (& id (context-program ctx)) 'propname
+ 				   (j2s-scheme rhs mode return ctx)
+ 				   (j2s-type rhs)
+-				   #f ctx #f :optim #f :cachefun #f)
++				   #f ctx #f :optim #f :cachefun #f))
+ 			       ,(liip (cdr withs))))))))
+ 	    ((isa? lhs J2SUndefined)
+ 	     (if (memq mode '(strict hopscript))
+@@ -1938,6 +1949,29 @@
+ 	 (else
+ 	  expr)))
+    
++   ;; Evaluate a reference and its old numeric value once. ToNumeric
++   ;; preserves BigInts and the old result of a postfix operation.
++   (define (host-update expr put)
++      (let ((prev (gensym 'prev)))
++         `(let ((,prev (js-tonumeric ,expr %this)))
++             ,(new-or-old prev
++                 `(,(if (eq? op '++) 'js-host-inc 'js-host-dec) ,prev %this) put))))
++
++   (define (host-access lhs::J2SAccess)
++      (with-access::J2SAccess lhs (obj field)
++         (let* ((target (gensym 'updateobj))
++                (name (gensym 'updatekey))
++                (prop (j2s-property-scheme field mode return ctx))
++                (static (or (isa? field J2SString) (isa? field J2SNumber)))
++                (key (if static prop name)))
++            `(let* ((,target ,(j2s-scheme obj mode return ctx))
++                    ,@(if static '() `((,name (js-host-reference ,target ,prop)))))
++                ,(host-update `(js-get ,target ,key %this)
++                    (lambda (val result)
++                       `(begin
++                           (js-put! ,target ,key ,val ,(strict-mode? mode) %this)
++                           ,result)))))))
++
+    (define (ref-inc op lhs::J2SRef rhs::J2SExpr type cast loc)
+       (let* ((prev (when (eq? retval 'old) (gensym 'prev)))
+ 	     (lhse (j2s-scheme lhs mode return ctx)))
+@@ -2407,8 +2441,55 @@
+ 	 (let loop ((lhs lhs)
+ 		    (cast #f))
+ 	    (cond
+-	       ((and (isa? lhs J2SRef) (not (isa? lhs J2SThis)))
+-		(ref-inc op lhs rhs type cast loc))
++               ((and (context-get ctx :scheme-host) (isa? lhs J2SWithRef))
++                ;; Resolve the binding once. A getter may delete it before
++                ;; PutValue, so repeating the scope search is incorrect.
++                (with-access::J2SWithRef lhs (id withs expr)
++                   (let ((key (& id (context-program ctx))))
++                      (let lookup ((scopes withs))
++                         (if (null? scopes)
++                             (loop expr cast)
++                             (let ((base (car scopes)))
++                                `(if (js-host-with-has ,base ,key)
++                                     ,(host-update `(js-host-with-get ,base ,key ,(strict-mode? mode))
++                                         (lambda (val result)
++                                            `(begin
++                                                (js-host-with-set ,base ,key ,val
++                                                   ,(strict-mode? mode))
++                                                ,result)))
++                                     ,(lookup (cdr scopes)))))))))
++               ((and (context-get ctx :scheme-host) (isa? lhs J2SAccess))
++                (if (host-super-access? lhs)
++                    (host-super-reference lhs mode return ctx #t
++                       (lambda (base key receiver)
++                          (host-update `(js-host-super-get ,base ,key ,receiver)
++                             (lambda (val result)
++                                `(begin
++                                    (js-host-super-put ,base ,key ,receiver ,val ,(strict-mode? mode))
++                                    ,result)))))
++                    (host-access lhs)))
++               ((and (context-get ctx :scheme-host) (isa? lhs J2SUnresolvedRef))
++                (with-access::J2SUnresolvedRef lhs (id cache)
++                   (host-update (j2s-unresolved id (or loc #t) cache loc ctx)
++                      (lambda (val result)
++                         `(begin
++                             ,(j2s-unresolved-put! (& id (context-program ctx))
++                                 val #t mode return loc)
++                             ,result)))))
++               ((and (context-get ctx :scheme-host) (isa? lhs J2SKontRef))
++                (with-access::J2SKontRef lhs (index gen id)
++                   (host-update `(js-generator-ref ,gen ,index ,(symbol->string! id))
++                      (lambda (val result)
++                         `(begin
++                             (js-generator-set! ,gen ,index ,val ,(symbol->string! id))
++                             ,result)))))
++               ((and (isa? lhs J2SRef) (not (isa? lhs J2SThis)))
++                (if (and (context-get ctx :scheme-host)
++                         (not (memq (j2s-type lhs) '(int32 uint32 int53 bint integer real number))))
++                    (host-update (j2s-scheme lhs mode return ctx)
++                       (lambda (val result)
++                          (j2s-scheme-set! lhs rhs val result mode return ctx #f loc)))
++                    (ref-inc op lhs rhs type cast loc)))
+ 	       ((isa? lhs J2SAccess)
+ 		(access-inc op lhs rhs (if (eq? op '++) 1 -1)))
+ 	       ((isa? lhs J2SUnresolvedRef)

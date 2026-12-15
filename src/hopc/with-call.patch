@@ -1,0 +1,47 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1630,18 +1630,32 @@
+ 		(call-fix-function fun (if idthis thisargs '()) f %gen args))))))
+    
+    (define (call-with-function fun::J2SWithRef args)
+-      (with-access::J2SWithRef fun (id withs loc)
+-	 (let loop ((withs withs))
+-	    (if (null? withs)
+-		(call-unknown-function 'direct fun '((js-undefined)) args)
+-		`(if ,(j2s-in? loc (& id (context-program ctx))
+-			 (car withs) ctx)
+-		     ,(call-unknown-function 'direct
+-			 (j2s-get loc (car withs) #f 'object
+-			    (& id (context-program ctx)) 'string 'any ctx #f)
+-			 (list (car withs)) args)
+-		     ,(loop (cdr withs)))))))
+-   
++      (with-access::J2SWithRef fun (id withs loc expr)
++         (define host (context-get ctx :scheme-host))
++         (define key (& id (context-program ctx)))
++         (define (invoke value receiver)
++            (if (and host (eq? id 'eval))
++                `(js-host-eval-ref ,(strict-mode? mode) ,value ,receiver
++                    ,@(map (lambda (arg) (j2s-scheme arg mode return ctx)) args))
++                (call-unknown-function 'direct value (list receiver) args)))
++         (let loop ((rest withs))
++            (if (null? rest)
++                (if (isa? expr J2SWithRef)
++                    (call-with-function expr args)
++                    (invoke (j2s-scheme expr mode return ctx) '(js-undefined)))
++                (let* ((base (car rest))
++                       ;; Eval variable records are declarative. Only
++                       ;; an actual with statement supplies a receiver.
++                       (receiver (if (and host (string-prefix? "%evalEnv" (symbol->string base)))
++                                     '(js-undefined) base)))
++                   `(if ,(if host `(js-host-with-has ,base ,key)
++                             (j2s-in? loc key base ctx))
++                        ,(invoke (if host
++                                        `(js-host-with-get ,base ,key ,(strict-mode? mode))
++                                        (j2s-get loc base #f 'object key 'string 'any ctx #f))
++                            receiver)
++                        ,(loop (cdr rest))))))))
++
+    (define (call-pragma fun::J2SPragma args)
+       (with-access::J2SPragma fun (expr)
+ 	 `(,expr %this ,@(j2s-scheme args mode return ctx))))

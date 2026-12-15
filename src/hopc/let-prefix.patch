@@ -1,0 +1,15 @@
+--- a/js2scheme/letopt.scm
++++ b/js2scheme/letopt.scm
+@@ -282,7 +282,11 @@
+ 		(let ((noopts '())
+ 		      (opts '()))
+ 		   (for-each (lambda (d)
+-				(if (decl-maybe-opt? d)
++				;; A let-opt value runs at block entry, before
++                                ;; the statements in prev. Only pending bindings
++                                ;; can move into the new, later block. This also
++                                ;; applies when a nested body is visited again.
++                                (if (eq? (decl-maybe-opt? d) #unspecified)
+ 				    (set! opts (cons d opts))
+ 				    (set! noopts (cons d noopts))))
+ 		      decls)

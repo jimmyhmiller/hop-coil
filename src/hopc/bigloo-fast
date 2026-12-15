@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+# Hopc spills serialized Scheme to a temporary file for inputs over 64 KiB.
+if [[ ${1:-} == -suffix && ${2:-} == ast ]]; then
+    exec < "$3"
+    shift 3
+elif [[ ${1:-} == - ]]; then
+    shift
+else
+    exec bigloo "$@"
+fi
+unset HOP_NUMERIC_PLANS
+if [[ ${1:-} == -fread-internal-src-file-name && ${2:-} == *.js && -f $2 &&
+      -d $FAST_ROOT/out/js/apps/node_modules/acorn ]]; then
+    HOP_NUMERIC_PLANS=$(mktemp)
+    trap 'rm -f "$HOP_NUMERIC_PLANS"' EXIT
+    export HOP_NUMERIC_PLANS
+    node "$FAST_ROOT/src/hopc/numeric.cjs" "$2" >"$HOP_NUMERIC_PLANS"
+fi
+# Bigloo 4.7b on arm64 miscompiles nonlocal control flow in minimatch
+# with -flocal-exit. Keep the other -Ox passes.
+"$FAST_ROOT/build/hop-optimize" | bigloo - "$@" -fno-local-exit \
+    -copt "-I$FAST_ROOT/src/hopc" -copt -mcpu=native -copt -ffp-contract=off

@@ -1,0 +1,12 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1004,6 +1004,9 @@
+       (with-access::J2SDecl decl (id)
+ 	 (find (lambda (f)
+ 		  (when (and (eq? (builtin-function-id f) id)
++                             ;; The Scheme host exposes unescape as a mutable
++                             ;; global. Preserve lookup and argument coercion.
++                             (not (and (eq? id 'unescape) (context-get ctx :scheme-host)))
+ 			     (if (builtin-function-module f)
+ 				 (when (isa? decl J2SDeclImport)
+ 				    (with-access::J2SDeclImport decl (import)

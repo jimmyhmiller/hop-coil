@@ -1,0 +1,14 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3725,7 +3725,10 @@
+ 	  =>
+ 	  (lambda (sexp)
+ 	     (epairify loc sexp)))
+-	 ((and (new-promise? clazz) (j2s-new-promise this mode return ctx))
++	 ;; The procedure shortcut erases the executor's arguments and
++         ;; rest protocol. The Scheme host needs the actual function object.
++         ((and (not (context-get ctx :scheme-host))
++               (new-promise? clazz) (j2s-new-promise this mode return ctx))
+ 	  =>
+ 	  (lambda (sexp)
+ 	     (epairify loc sexp)))

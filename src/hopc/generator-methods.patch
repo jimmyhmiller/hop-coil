@@ -1,0 +1,44 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3902,10 +3902,38 @@
+ 		  prop))))
+       
+       (define (property-init props)
+-	 (let ((token (peek-token)))
++         (let* ((token (peek-token))
++                (gen (and (eq? (token-type token) '*)
++                          (consume-any!))))
+ 	    (let loop ((tokname (property-name destructuring? #f)))
+-	       (let ((name (when (pair? tokname) (token-value tokname))))
+-		  (cond
++	       (let* ((name (when (pair? tokname) (token-value tokname)))
++                      (async (and (not gen)
++                                  (eq? (token-value token) 'async)
++                                  (config-get conf :scheme-host)
++                                  (or (j2s-reserved-id? (peek-token-type))
++                                      (memq (peek-token-type)
++                                         '(ID RESERVED type STRING ESTRING OSTRING NUMBER OCTALNUMBER LBRACKET true false null *)))
++                                  (not (at-new-line-token?)))))
++                  (cond
++                     ((or gen async)
++                      ;; After the star, get and set are ordinary method
++                      ;; names. Computed keys retain their evaluation site.
++                      (let* ((loc (token-loc token))
++                             (star (or gen (and (eq? (peek-token-type) '*)
++                                                (consume-any!))))
++                             (id (if async (property-name #f #f) tokname))
++                             (key (if (pair? id)
++                                      (instantiate::J2SString
++                                         (loc (token-loc id))
++                                         (val (symbol->string (token-value id))))
++                                      id))
++                             (fun (function #f token '__proto__ async star)))
++                         (with-access::J2SFun fun (generator)
++                            (set! generator (if star #t #f)))
++                         (instantiate::J2SDataPropertyInit
++                            (loc loc)
++                            (name key)
++                            (val (if async (async->generator fun) fun)))))
+ 		     ((memq name '(get set))
+ 		      (case (peek-token-type)
+ 			 ((ID RESERVED type get set)

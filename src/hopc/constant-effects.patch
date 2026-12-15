@@ -1,0 +1,61 @@
+--- a/js2scheme/globvar.scm
++++ b/js2scheme/globvar.scm
+@@ -66,27 +66,42 @@
+ ;*    Used for initialization values (J2SInit and J2SDeclInit).        */
+ ;*---------------------------------------------------------------------*/
+ (define (constant? expr::J2SExpr)
++   ;; Propagating a binding removes its initializer and re-evaluates
++   ;; it at every reference. Stable identity does not imply stable
++   ;; properties or primitive conversion. In particular in, instanceof
++   ;; and delete observe mutable state even with two constant inputs.
++   (define (primitive-literal? x)
++      (or (isa? x J2SNativeString)
++          (isa? x J2SString)
++          (isa? x J2SBool)
++          (isa? x J2SUndefined)
++          (isa? x J2SNull)
++          (and (isa? x J2SNumber)
++               (with-access::J2SNumber x (val) (not (bignum? val))))))
+    (cond
+-      ((or (isa? expr J2SLiteralCnst)
+-	   (isa? expr J2SNativeString)
+-	   (isa? expr J2SString)
+-	   (isa? expr J2SBool)
+-	   (isa? expr J2SUndefined)
+-	   (isa? expr J2SNull)
+-	   (isa? expr J2SNumber))
+-       #t)
++      ((primitive-literal? expr) #t)
++      ((isa? expr J2SLiteralCnst)
++       (with-access::J2SLiteralCnst expr (val) (primitive-literal? val)))
+       ((isa? expr J2SRef)
+        (with-access::J2SRef expr (decl)
+-	  (with-access::J2SDecl decl (writable)
+-	     (or (not writable) (not (decl-usage-has? decl '(assig uninit)))))))
++          (and (not (isa? decl J2SDeclExtern))
++               (not (isa? decl J2SDeclImport))
++               (with-access::J2SDecl decl (scope)
++                  (and (not (eq? scope 'unbound))
++                       (not (decl-usage-has? decl '(assig uninit))))))))
+       ((isa? expr J2SUnary)
+-       (with-access::J2SUnary expr (expr)
+-	  (constant? expr)))
++       (with-access::J2SUnary expr (op expr)
++          (case op
++             ((! typeof void) (constant? expr))
++             ((+ - ~) (primitive-literal? expr))
++             (else #f))))
+       ((isa? expr J2SBinary)
+-       (with-access::J2SBinary expr (lhs rhs)
+-	  (and (constant? lhs) (constant? rhs))))
+-      (else
+-       #f)))
++       (with-access::J2SBinary expr (op lhs rhs)
++          (case op
++             ((=== !==) (and (constant? lhs) (constant? rhs)))
++             ((in instanceof) #f)
++             (else (and (primitive-literal? lhs) (primitive-literal? rhs))))))
++      (else #f)))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    collect-gloconst* ::J2SNode ...                                  */

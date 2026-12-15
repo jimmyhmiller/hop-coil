@@ -1,0 +1,229 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -486,60 +486,20 @@
+ ;*    j2s-template-grammar ...                                         */
+ ;*---------------------------------------------------------------------*/
+ (define j2s-template-grammar
+-   (regular-grammar ()
+-      ((or (: (* (out "`{")) "`")
+-	   (: (* (out "`$")) "`")
+-	   (: (* (or (out "`$") (: #\$ (out "`${")))) "`")
+-	   (: (* (or (out "`$") (: #\$ (out "`${")))) "$`")
+-	   (: "$`"))
+-       ;; template string no escape
+-       (let ((str (the-substring 0 -1)))
+-	  (token-string (pregexp-replace* "\r\n?" str "\n")
+-	     (the-length) 'TSTRING)))
+-      ((or (: (* (or (out "`{") "\\`")) "`")
+-	   (: (* (or (out "`$") "\\`")) "`")
+-	   (: (* (or (out "`$") "\\`" (: #\$ (out "`${")))) "`")
+-	   (: (* (or (out "`$") "\\`" (: #\$ (out "`${")))) "$`"))
+-       ;; template string no escape
+-       (let ((str (the-substring 0 -1)))
+-	  (token-string
+-	     (pregexp-replace* "\r\n?"
+-		(pregexp-replace* "\\\\" str "")
+-		"\n")
+-	     (the-length) 'TSTRING)))
+-      
+-      ((: (* (or (out "`$") (: #\$ (or (out "${`") (: #\$ (out "{")))))) "${")
+-       ;; template string with escape sequence
++   (regular-grammar
++      ;; Keep raw template segments until the parser knows whether this
++      ;; is a tag call. Quoted backticks and dollars are ordinary text.
++      ((quoted (: #\\ (or all #\Newline)))
++       (segment (: (* (or (out "`$\\") quoted
++                         (: (+ #\$) (or (out "`$\\{") quoted))))
++                   (* #\$))))
++      ((: segment "`")
++       (token-string (pregexp-replace* "\r\n?" (the-substring 0 -1) "\n")
++          (the-length) 'TSTRING))
++      ((: segment "${")
+        (rgc-buffer-unget-char (the-port) (char->integer #\{))
+-       (token 'TEMPLATE (pregexp-replace* "\r\n?" (the-substring 0 -1) "\n")
+-	  (the-length)))
+-      ((: (* (or (out "`$") "\\`" (: #\$ (or (out "${`") (: #\$ (out "{")))))) "${")
+-       ;; template string with escape sequence
+-       (rgc-buffer-unget-char (the-port) (char->integer #\{))
+-       (token 'TEMPLATE
+-	  (pregexp-replace* "\r\n?"
+-	     (pregexp-replace* "\\\\" (the-substring 0 -1) "")
+-	     "\n")
+-	  (the-length)))
+-      
+-      ((: (* (or (out "`$") (: #\$ (out "${`")))) "$${")
+-       ;; template string with escape, with double $$
+-       (let ((str (the-substring 0 -1)))
+-	  (rgc-buffer-unget-char (the-port) (char->integer #\{))
+-	  (token-string (pregexp-replace "[$][$]" (pregexp-replace* "\r\n?" str "\n") "$")
+-	     (the-length) 'TEMPLATE)))
+-      ((: (* (or (out "`$") "\\`" (: #\$ (out "${`")))) "$${")
+-       ;; template string with escape, with double $$
+-       (let ((str (the-substring 0 -1)))
+-	  (rgc-buffer-unget-char (the-port) (char->integer #\{))
+-	  (token-string
+-	     (pregexp-replace "[$][$]"
+-		(pregexp-replace* "\r\n?"
+-		   (pregexp-replace* "\\\\" str "")
+-		   "\n")
+-		"$")
+-	     (the-length) 'TEMPLATE)))
+-
++       (token-string (pregexp-replace* "\r\n?" (the-substring 0 -1) "\n")
++          (the-length) 'TEMPLATE))
+       (else
+        (let ((c (the-failure)))
+ 	  (cond
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -833,9 +833,9 @@
+ 			  (set! binder 'let)
+ 			  (set! val (instantiate::J2SDProducer
+ 				       (loc loc)
+-				       (size (if objectp -1 (length bindings)))
++				       (size (destructure-count lhs))
+ 				       (decl decl)
+-				       (type (if objectp 'object 'array))
++				       (type (if objectp (if (config-get conf :scheme-host) 'any 'object) 'array))
+ 				       (expr rhs))))
+ 		       (cons* tmp decl bindings))
+ 		    (let* ((assig (consume-token! '=))
+@@ -844,8 +844,8 @@
+ 			  (set! binder 'let)
+ 			  (set! val (instantiate::J2SDProducer
+ 				       (loc loc)
+-				       (size (if objectp -1 (length bindings)))
+-				       (type (if objectp 'object 'array))
++				       (size (destructure-count lhs))
++				       (type (if objectp (if (config-get conf :scheme-host) 'any 'object) 'array))
+ 				       (decl decl)
+ 				       (expr rhs))))
+ 		       (cons decl bindings)))))
+@@ -2688,8 +2688,8 @@
+ 			      (set! binder 'let-opt)
+ 			      (set! val (instantiate::J2SDProducer
+ 					   (loc loc)
+-					   (size (if objectp -1 (length inits)))
+-					   (type (if objectp 'object 'array))
++					   (size (destructure-count lhs))
++					   (type (if objectp (if (config-get conf :scheme-host) 'any 'object) 'array))
+ 					   (decl decl)
+ 					   (expr rhs))))
+ 			   (J2SBindExit #f
+@@ -3209,4 +3209,10 @@
+ 	 (pop-open-token (consume-token! 'RBRACE))
+ 	 expr))
+ 
++   (define (template-cooked tok)
++      (let ((cooked (j2s-escape-js-string (token-value tok) input-port)))
++         (if (eq? (token-type cooked) 'ESTRING)
++             (token-value cooked)
++             (parse-token-error "Invalid template escape" tok))))
++
+    (define (template-expressions::pair cellp::bool)
+@@ -3223,7 +3229,7 @@
+ 		 (vals '()))
+ 	 (let ((val (instantiate::J2SString
+ 		       (loc (token-loc tok))
+-		       (val (token-value tok)))))
++		       (val (if cellp (token-value tok) (template-cooked tok))))))
+ 	    (case (token-type tok)
+ 	       ((TSTRING)
+ 		(reverse! (cons val vals)))
+@@ -3491,7 +3497,9 @@
+ 	     (instantiate::J2SString
+ 		(escape '())
+ 		(loc (token-loc token))
+-		(val (token-value token)))))
++		(val (if (eq? (token-type token) 'TSTRING)
++                         (template-cooked token)
++                         (token-value token))))))
+ 	 ((ESTRING)
+ 	  (let ((token (consume-token! 'ESTRING)))
+ 	     (instantiate::J2SString
+@@ -4244,6 +4252,14 @@
+ 	     body))
+        body))
+ 
++;; Array elisions consume values, whereas the temporary declarations
++;; produced by destructure-path do not. A rest element consumes to done.
++(define (destructure-count lhs::J2SExpr)
++   (if (isa? lhs J2SArray)
++       (with-access::J2SArray lhs (exprs len)
++          (if (any (lambda (e) (isa? e J2SSpread)) exprs) -2 len))
++       -1))
++
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-destructure ...                                              */
+ ;*---------------------------------------------------------------------*/
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -1507,11 +1507,10 @@
+ 	 ((eq? (j2s-type obj) 'array) 'js-array-for-of)
+ 	 (else 'js-for-of)))
+ 
+-   (define (close op close)
+-      (cond
+-	 ((eq? op 'in) '())
+-	 (close '(#t))
+-	 (else '(#f))))
++   ;; An abrupt completion includes a non-local return, even if the
++   ;; callback has no expression that can explicitly throw.
++   (define (close op)
++      (if (eq? op 'in) '() '(#t)))
+    
+    (define (for-in/break-comp tmp name props obj body set op)
+       (with-access::J2SForIn this (need-bind-exit-break need-bind-exit-continue id)
+@@ -1523,7 +1522,7 @@
+ 			      `(bind-exit (,(j2s-escape-id '%continue id))
+ 				  ,(j2s-scheme body mode return ctx))
+ 			      (j2s-scheme body mode return ctx)))
+-		      ,@(close op #t)
++		      ,@(close op)
+ 		      %this)))
+ 	    (if need-bind-exit-break
+ 		`(bind-exit (,(j2s-escape-id '%break id)) ,for)
+@@ -1540,7 +1539,7 @@
+ 				 `(bind-exit (,(j2s-escape-id '%continue id))
+ 				     ,(j2s-scheme body mode acc-return ctx))
+ 				 (j2s-scheme body mode acc-return ctx)))
+-			 ,@(close op #t)
++			 ,@(close op)
+ 			 %this)
+ 			%acc)))
+ 	    (if need-bind-exit-break
+@@ -1557,7 +1556,7 @@
+ 	  (lambda (,name %this)
+ 	     ,set
+ 	     ,(j2s-scheme body mode return ctx))
+-	  ,@(close op (throw? body))
++	  ,@(close op)
+ 	  %this))
+ 
+    (define (for-in/w-break-eval tmp name props obj body set op)
+@@ -1566,7 +1565,7 @@
+ 	     (lambda (,name %this)
+ 		,set
+ 		,(j2s-scheme body mode acc-return ctx))
+-	     ,@(close op (throw? body))
++	     ,@(close op)
+ 	     %this)
+ 	  %acc))
+ 
+@@ -3801,10 +3800,12 @@
+    (with-access::J2SDProducer this (expr size)
+       (let ((sexpr (j2s-scheme expr mode return ctx)))
+ 	 (cond
+-	    ((=fx size -1)
+-	     sexpr)
+-	    ((eq? (j2s-type expr) 'array)
+-	     sexpr)
++            ((=fx size -1)
++             (if (context-get ctx :scheme-host)
++                 `(js-host-require-object ,sexpr)
++                 sexpr))
++	    ((=fx size -2)
++	     `(js-jsobject->jsarray ,sexpr %this))
+ 	    (else
+ 	     `(js-iterator-to-array ,sexpr ,size %this))))))
+ 

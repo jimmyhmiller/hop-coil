@@ -1,0 +1,12 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3438,6 +3438,9 @@
+    
+    (define (new-builtin? clazz builtin)
+       (cond
++         ;; An exposed script binding can name a different constructor.
++         ;; Generate an ordinary construction using the resolved value.
++         ((and (context-get ctx :scheme-host) (isa? clazz J2SUnresolvedRef)) #f)
+ 	 ((is-builtin-ref? clazz builtin)
+ 	  #t)
+ 	 ((old-new-builtin? clazz builtin)

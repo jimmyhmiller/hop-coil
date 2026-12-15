@@ -1,0 +1,62 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -747,6 +747,21 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SForIn ...                                          */
+ ;*---------------------------------------------------------------------*/
++;; Resolve the immutable target before CPS converts an escaping
++;; lexical binding into a generator slot. The write must throw at
++;; run time, after evaluation of the value and the binding's TDZ check.
++(define (immutable-target lhs)
++   (cond
++      ((isa? lhs J2SRef)
++       (with-access::J2SRef lhs (decl)
++          (and (j2s-const? decl) lhs)))
++      ((isa? lhs J2SParen)
++       (with-access::J2SParen lhs (expr) (immutable-target expr)))
++      (else #f)))
++
++(define (immutable-write loc ref val)
++   (J2SHopCall (J2SHopRef 'js-host-const-write) val ref))
++
+ (define-walk-method (resolve! this::J2SForIn env mode withs wenv genv ctx conf)
+ 
+    (define (let->init d::J2SDecl writable)
+@@ -814,7 +829,16 @@
+ 	  (set! lhs (resolve! lhs env mode withs wenv genv ctx conf))
+ 	  (set! obj (resolve! obj env mode withs wenv genv ctx conf))
+ 	  (set! body (resolve! body env mode withs wenv genv ctx conf))
+-	  this)
++          (let ((ref (and (config-get conf :scheme-host) (immutable-target lhs))))
++             (if ref
++                 (let ((endloc loc)
++                       (tmp (J2SLetOpt '(ref assig) (gensym '%item) (J2SUndefined))))
++                    (set! lhs (J2SRef tmp))
++                    (set! body (J2SBlock
++                                  (J2SStmtExpr (immutable-write loc ref (J2SRef tmp)))
++                                  body))
++                    (J2SLetBlock (list tmp) this))
++                 this)))
+ 	 ((let-init? lhs)
+ 	  (resolve! (for-in-let this) env mode withs wenv genv ctx conf))
+ 	 (else
+@@ -1186,7 +1210,18 @@
+ 	       ((isa? lhs J2SParen)
+ 		(with-access::J2SParen lhs (expr)
+ 		   (loop expr)))))))
+-   this)
++   (with-access::J2SAssig this (loc lhs rhs)
++      (let ((ref (and (config-get conf :scheme-host)
++                      (not (isa? this J2SInit)) (immutable-target lhs))))
++         (cond
++            ((not ref) this)
++            ((or (isa? this J2SPrefix) (isa? this J2SPostfix))
++             ;; The result is discarded, but ToNumeric can run guest code.
++             (immutable-write loc ref (J2SHopCall (J2SHopRef 'js-tonumeric) ref)))
++            ((isa? this J2SAssigOp)
++             (with-access::J2SAssigOp this (op)
++                (immutable-write loc ref (J2SBinary/type op 'any ref rhs))))
++            (else (immutable-write loc ref rhs))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SObjInit ...                                        */

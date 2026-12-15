@@ -1,0 +1,120 @@
+diff --git a/js2scheme/scheme-call.scm b/js2scheme/scheme-call.scm
+index d11a5f1..97ff540 100644
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -2017,9 +2017,49 @@
+ 	  #f)))
+    
+    (with-access::J2SCall this (loc profid fun thisargs args protocol)
+-      (let ((expr (spread->array-expr loc args #f)))
++      (let* ((host (and (context-get ctx :scheme-host)
++                         (or (isa? fun J2SSuper) (isa? fun J2SAccess)
++                             (and (eq? protocol 'spread) (not (isa? fun J2SHopRef))))))
++             (expr (unless host (spread->array-expr loc args #f))))
+ 	 (cond
+-	    ((and (isa? fun J2SRef)
++	    ((and (isa? fun J2SSuper) (context-get ctx :scheme-host))
++              (with-access::J2SSuper fun (context)
++                 (let ((parent `(js-class-parent ,(class-class-id context))))
++                    `(begin
++                        (set! this
++                           (js-init-this
++                              (js-super-apply ,parent new-target
++                                 ,@(if (and (null? (cdr args))
++                                            (spread-stack-vararg? (car args)))
++                                       (with-access::J2SSpread (car args) (expr)
++                                          (list (j2s-scheme expr mode return ctx)
++                                             (j2s-arguments-object-id)))
++                                       (list (j2s-host-array-spread args mode return ctx))))
++                              this))
++                        ,@(j2s-scheme-init-instance-properties context mode return ctx)
++                        this))))
++             ((and host (isa? fun J2SAccess))
++              (with-access::J2SAccess fun (obj)
++                 (if (isa? obj J2SSuper)
++                     ;; Compile the complete super reference. Its lookup
++                     ;; base is the home object's current prototype, but
++                     ;; the call uses the original lexical receiver.
++                     (with-access::J2SSuper obj (decl)
++                        `(js-apply-array %this ,(j2s-scheme fun mode return ctx)
++                            ,(j2s-decl-scm-id decl ctx)
++                            ,(j2s-host-array-spread args mode return ctx)))
++                     (let* ((o (gensym 'o))
++                            (f (gensym 'f))
++                            (axs (duplicate::J2SAccess fun (obj (J2SHopRef o)))))
++                        `(let* ((,o ,(j2s-scheme obj mode return ctx))
++                                (,f ,(j2s-scheme axs mode return ctx)))
++                            (js-apply-array %this ,f ,o
++                               ,(j2s-host-array-spread args mode return ctx)))))))
++             (host
++              `(js-apply-array %this ,(j2s-scheme fun mode return ctx)
++                  ,@(map (lambda (a) (j2s-scheme a mode return ctx)) thisargs)
++                  ,(j2s-host-array-spread args mode return ctx)))
++             ((and (isa? fun J2SRef)
+ 		  (with-access::J2SRef fun (decl)
+ 		     (or (isa? decl J2SDeclFun)
+ 			 (and (isa? decl J2SDeclInit)
+--- a/js2scheme/scheme-array.scm
++++ b/js2scheme/scheme-array.scm
+@@ -114,7 +114,9 @@
+ 			   vec
+ 			   `(js-vector->jsarray ,vec %this))))))
+ 	    ((any (lambda (x) (isa? x J2SSpread)) exprs)
+-	     (j2s-scheme (spread->array-expr loc exprs #t) mode return ctx))
++	     (if (context-get ctx :scheme-host)
++                 (j2s-host-array-spread exprs mode return ctx)
++                 (j2s-scheme (spread->array-expr loc exprs #t) mode return ctx)))
+ 	    ((any (lambda (x) (isa? x J2SArrayAbsent)) exprs)
+ 	     (let ((vec `(vector ,@sexprs)))
+ 		(epairify loc
+diff --git a/js2scheme/scheme.scm b/js2scheme/scheme.scm
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3461,6 +3461,11 @@
+ 	     
+    (with-access::J2SNew this (loc caches clazz args type)
+       (cond
++         ((and (context-get ctx :scheme-host)
++               (any (lambda (n) (isa? n J2SSpread)) args))
++          (epairify loc
++             `(js-host-construct-spread ,(j2s-scheme clazz mode return ctx)
++                 ,(j2s-host-array-spread args mode return ctx))))
+ 	 ((any (lambda (n) (isa? n J2SSpread)) args)
+ 	  (epairify loc
+ 	     `(apply js-new %this ,(j2s-scheme clazz mode return ctx)
+diff --git a/js2scheme/scheme-spread.scm b/js2scheme/scheme-spread.scm
+--- a/js2scheme/scheme-spread.scm
++++ b/js2scheme/scheme-spread.scm
+@@ -25,13 +25,31 @@
+ 	   __js2scheme_scheme-cast
+ 	   __js2scheme_scheme-arguments)
+ 
+-   (export (spread->array-expr::J2SExpr loc exprs::pair copy?::bool)
++   (export (j2s-host-array-spread exprs mode return ctx)
++           (spread->array-expr::J2SExpr loc exprs::pair copy?::bool)
+ 	   (j2s-spread->expr-list exprs mode return conf)
+ 	   (j2s-spread->expr-vector exprs mode return conf)))
+    
+ ;*---------------------------------------------------------------------*/
+ ;*    spread->array-expr::J2SExpr ...                                  */
+ ;*---------------------------------------------------------------------*/
++;; In the Scheme host each spread is a separate evaluation step.
++;; Array.prototype.concat is observable and is not used by spread syntax.
++(define (j2s-host-array-spread exprs mode return ctx)
++   (define (parts exprs)
++      (if (null? exprs)
++          '()
++          (multiple-value-bind (values rest)
++             (collect-no-spread exprs)
++             (if (null? values)
++                 (with-access::J2SSpread (car rest) (expr)
++                    (cons `(js-host-spread ,(j2s-scheme expr mode return ctx))
++                       (parts (cdr rest))))
++                 (cons `(js-host-elements
++                           ,@(map (lambda (v) (j2s-scheme v mode return ctx)) values))
++                    (parts rest))))))
++   `(js-host-array-spread ,@(parts exprs)))
++
+ (define (spread->array-expr::J2SExpr loc exprs::pair copy?)
+    
+    (define (exprs->arr-list exprs)

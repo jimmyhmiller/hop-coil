@@ -1,0 +1,39 @@
+diff --git a/js2scheme/scheme-utils.scm b/js2scheme/scheme-utils.scm
+index 1f56c63..bff785a 100644
+--- a/js2scheme/scheme-utils.scm
++++ b/js2scheme/scheme-utils.scm
+@@ -1017,14 +1017,15 @@
+ 	      =>
+ 	      (lambda (idx)
+ 		 `(js-object-inline-set! ,obj ,idx ,val)))
++	     ;; j2s-put! already receives a boolean throw flag.
+ 	     ((eq? tyobj 'array)
+ 	      (case typrop
+ 		 ((uint32)
+ 		  `(js-array-index-set! ,obj ,prop
+-		      ,val ,(strict-mode? mode) %this))
++		      ,val ,mode %this))
+ 		 ((int32)
+ 		  `(js-array-fixnum-set! ,obj (int32->fixnum ,prop)
+-		      ,val ,(strict-mode? mode) %this))
++		      ,val ,mode %this))
+ 		 ((string)
+ 		  (if (eq? tyval 'length)
+ 		      (with-access::J2SString field ((name val) loc)
+@@ -1035,13 +1036,13 @@
+ 				val
+ 				(cadr loc) (caddr loc))))
+ 		      `(js-array-string-set! ,obj ,prop
+-			  ,val ,(strict-mode? mode) %this)))
++			  ,val ,mode %this)))
+ 		 (else
+ 		  (if (or (not field) (mightbe-number? field))
+ 		      `(js-array-set! ,obj ,prop ,val
+-			  ,(strict-mode? mode) %this)
++			  ,mode %this)
+ 		      `(js-array-noindex-set! ,obj ,prop ,val
+-			  ,(strict-mode? mode) %this)))))
++			  ,mode %this)))))
+ 	     ((eq? tyobj 'jsvector)
+ 	      (case typrop
+ 		 ((uint32)

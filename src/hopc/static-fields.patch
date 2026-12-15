@@ -1,0 +1,49 @@
+--- a/js2scheme/ast.scm
++++ b/js2scheme/ast.scm
+@@ -305,6 +305,15 @@
+ 
+ 	   (class J2SClass::J2SExpr
+ 	      (endloc::pair read-only (info '("notraverse")))
++              ;; Name supplied by NamedEvaluation, without creating a
++              ;; lexical self binding on an anonymous class expression.
++              (inferred-name (default #f) (info '("notraverse")))
++              ;; One lexical vector per evaluation, shared by closures
++              ;; using any of this class's private names.
++              (private-environment (default #f) (info '("notraverse")))
++              ;; In suspended heads, keep the reference to the prepared
++              ;; instance prototype visible to liveness and capture analysis.
++              (prepared::pair-nil (default '()) (info '("ast")))
+ 	      (name read-only (info '("notraverse")))
+ 	      (decl (default #f) (info '("jsonref" "notraverse")))
+ 	      (super::J2SExpr (info '("ast")))
+@@ -320,6 +329,11 @@
+ 
+ 	   (class J2SClassElement::J2SNode
+ 	      (static::bool read-only)
++              ;; Initializers execute in a fresh strict function scope.
++              ;; none, field, named-field (SetFunctionName), or block.
++              (initializer::symbol (default 'none) (info '("notraverse")))
++              ;; Lexical private-name reference, including its slot number.
++              (private-key (default #f) (info '("notraverse")))
+ 	      (prop::J2SPropertyInit (info '("ast")))
+ 	      (type (default 'any))
+ 	      (clazz (default #f) (info '("notraverse")))
+@@ -517,6 +531,9 @@
+ 
+ 	   (class J2SPropertyInit::J2SNode
+ 	      (name::J2SExpr (info '("ast")))
++              ;; A computed class key is evaluated once per class,
++              ;; including when its field is initialized per instance.
++              (computed-key (default #f) (info '("notraverse")))
+ 	      (cache (default #f) (info '("nojson" "notraverse"))))
+ 	   
+ 	   (class J2SDataPropertyInit::J2SPropertyInit
+@@ -1327,7 +1344,7 @@
+ (gen-walks J2SKont body)
+ (gen-walks J2SCast expr)
+ (gen-walks J2SCheck expr)
+-(gen-walks J2SClass super (elements))
++(gen-walks J2SClass super (prepared) (elements))
+ (gen-walks J2SClassElement prop)
+ (gen-walks J2SDProducer expr)
+ (gen-walks J2SDConsumer expr)

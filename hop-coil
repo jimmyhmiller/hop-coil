@@ -1,0 +1,70 @@
+#!/bin/sh
+# Hopc is the frontend. Only Coil Scheme compiles the program to machine code.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+hop="$root/out/js/hop"
+emit=false
+if [ "${1-}" = --emit-scheme ]; then
+  emit=true
+  shift
+fi
+unit=
+component=false
+commonjs=--js-commonjs-export
+if [ "${1-}" = --component ]; then
+  if [ "$emit" != true ]; then
+    echo '--component requires --emit-scheme' >&2
+    exit 2
+  fi
+  case "${2-}" in
+    base|part|last) unit=--component="$2"; component=true; commonjs=--js-no-commonjs-export; shift 2 ;;
+    *) echo 'expected --component base|part|last' >&2; exit 2 ;;
+  esac
+fi
+goal=auto
+case "${1-}" in
+  --script) goal=script; shift ;;
+  --module) goal=module; shift ;;
+esac
+prelude=
+if [ "$goal" = module ] && [ "${1-}" = --prelude ] && [ "$#" -ge 2 ]; then
+  prelude=$2; shift 2
+fi
+if [ "$#" -ne 3 ] || [ "$2" != -o ] || [ ! -f "$1" ] || [ "$1" -ef "$3" ]; then
+  echo 'usage: hop-coil [--emit-scheme] [--script|--module [--prelude script.js]] input.js -o output' >&2
+  exit 2
+fi
+if [ ! -x "$hop/bin/hopc" ]; then
+  echo 'Run bench/js/setup.sh first to build the Hopc frontend.' >&2
+  exit 1
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/hop-coil.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+if [ "$component" = true ] && [ -f "$1.origins" ]; then
+  globals=$(node "$root/src/hopc/coil/syntax.cjs" "$1" --source-type "$goal" "$tmp/ranges.json" --locations "$1.origins")
+else
+  globals=$(node "$root/src/hopc/coil/syntax.cjs" "$1" --source-type "$goal" "$tmp/ranges.json")
+fi
+make -s -C "$root" build/read-hop
+if [ "$globals" = module ] || [ "$globals" = dynamic-script ]; then
+  node "$root/src/hopc/coil/modules.cjs" "$1" "$tmp" "$prelude" "$globals"
+  if [ -n "$unit" ]; then
+    echo 'bundle components must be classic scripts' >&2
+    exit 2
+  fi
+  node "$root/src/hopc/coil/lower.cjs" --graph "$tmp/graph.json" > "$tmp/program.scm"
+else
+  DYLD_LIBRARY_PATH="$hop/lib/hop/3.7.0${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+    "$hop/bin/hopc" -O2 -fno-ccall -fno-propcache -fno-pce --js-option scheme-host true --js-option scheme-globals "$globals" --js-option scheme-module false --js-option scheme-component "$component" "$commonjs" --safe -s -o "$tmp/hop.scm" "$1"
+  "$root/build/read-hop" "$tmp/hop.scm" > "$tmp/forms.jsonl"
+  node "$root/src/hopc/coil/lower.cjs" "$tmp/forms.jsonl" "$1" "$tmp/ranges.json" $unit > "$tmp/program.scm"
+fi
+if [ -n "${HOP_COIL_DUMP:-}" ]; then
+  mkdir -p "$HOP_COIL_DUMP"
+  cp "$tmp/"*.scm "$HOP_COIL_DUMP/"
+fi
+if "$emit"; then
+  cp "$tmp/program.scm" "$3"
+else
+  "$root/scheme-aot" --with-js-runtime "$tmp/program.scm" -o "$3"
+fi

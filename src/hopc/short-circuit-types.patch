@@ -1,0 +1,22 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -1696,7 +1696,7 @@
+ 			   (with-access::J2SRef rhs (decl)
+ 			      (set! env (extend-env env decl 'function))))
+ 			'bool)
+-		       ((&& OR OR*)
++		       ((&& OR OR* ??)
+ 			(cond
+ 			   ((or (eq? typr 'any) (eq? typl 'any))
+ 			    'any)
+@@ -1708,7 +1708,9 @@
+ 			'integer)
+ 		       (else
+ 			'any))))
+-	    (return typ (if (memq op '(OR OR*)) (env-merge envl envr) envr)
++	    ;; A short-circuit expression may leave every right-hand
++            ;; assignment unevaluated, including x ??= and x &&=.
++            (return typ (if (memq op '(OR OR* && ??)) (env-merge envl envr) envr)
+ 	       (append bkl bkr))))))
+    
+ ;*---------------------------------------------------------------------*/

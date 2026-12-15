@@ -1,0 +1,35 @@
+diff --git a/hopscript/property.scm b/hopscript/property.scm
+index 183b615..33b060f 100644
+--- a/hopscript/property.scm
++++ b/hopscript/property.scm
+@@ -2885,11 +2885,11 @@
+ 		  (js-assert-object obj "js-get-jsobject-name/cache-miss")
+ 		  (cond
+ 		     ((isa? el-or-desc JsPropertyDescriptor)
+-		      ;; accessor property
+-		      (if (eq? o obj)
+-			  (js-pcache-update-accessor! cache i o)
+-			  (js-pcache-update-descriptor! cache i o obj))
+-		      (js-property-value o obj name el-or-desc %this))
++		      ;; Two instances with the same shape can close over different
++                      ;; getters. Only a prototype descriptor has a shared owner.
++                      (unless (eq? o obj)
++                         (js-pcache-update-descriptor! cache i o obj))
++                      (js-property-value o obj name el-or-desc %this))
+ 		     ((eq? o obj)
+ 		      ;; direct access to the direct object
+ 		      (cond
+@@ -3214,10 +3214,9 @@
+ 		(when (and (>=fx index 0) cache)
+ 		   (with-access::JsObject propobj (cmap)
+ 		      (unless (eq? cmap (js-not-a-cmap))
+-			 (if (eq? o propobj)
+-			     (js-pcache-update-accessor! cache index propobj)
+-			     (js-pcache-update-descriptor! cache index o propobj)))))
+-		(%set o v)
++			 (unless (eq? o propobj)
++                             (js-pcache-update-descriptor! cache index o propobj)))))
++            (%set o v)
+ 		v)
+ 	     ;; 8.12.4, setp 2.a
+ 	     (reject "No setter defined"))))

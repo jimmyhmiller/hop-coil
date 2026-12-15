@@ -1,0 +1,15 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -218,7 +218,11 @@
+       ((: "//" (* (or (out "\n\xe2\r")
+ 		      (: "\xe2" (out "\x80"))
+ 		      (: "\xe2\x80" (out "\xa8\xa9")))))
+-       (if (and (>fx (the-length) 20)
++       ;; A component can contain several complete scripts, with
++       ;; their own source map directives. They are ordinary comments
++       ;; here. The component provides an origin table for each script.
++       (if (and (not (config-get conf :scheme-component))
++                (>fx (the-length) 20)
+ 		(=fx (the-byte-ref 2) (char->integer #\#)))
+ 	   ;; source-map parsing
+ 	   (let* ((s (the-substring 3 (the-length)))

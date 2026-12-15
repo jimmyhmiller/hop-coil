@@ -1,0 +1,15 @@
+diff --git a/js2scheme/scheme-call.scm b/js2scheme/scheme-call.scm
+index d11a5f1..b1b0d13 100644
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -144,10 +144,6 @@
+ 	("trim" js-jsstring-trim string () %this #f)
+ 	("trim" js-jsstring-maybe-trim any () %this #t)
+ 	("slice" ,j2s-jsstring-slice string (any any) %this)
+-	("padStart" ,j2s-jsstring-maybe-padstart any (any any) #t)
+-	("padStart" ,j2s-jsstring-padstart string (any any) #t)
+-	("padEnd" ,j2s-jsstring-maybe-padend any (any any) #t)
+-	("padEnd" ,j2s-jsstring-padend string (any any) #t)
+ 	("concat" js-jsstring-append string (string) #f)
+ 	("concat" js-jsstring-concat string (any) %this #f)
+ 	;; regexp

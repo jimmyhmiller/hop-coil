@@ -1,0 +1,29 @@
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -1564,6 +1564,26 @@
+ 	 (J2SLetBlock (list declv decl bdecl cdecl)
+ 	    (J2SReturn #t (J2SKontCall decl) fun)))))
+       
++;; A labelled statement can enclose a suspension without being a
++;; loop. Both falling through and breaking out must resume the same
++;; continuation. A nested finally may intercept the target first.
++(define-method (cps this::J2SLabel k r kbreaks kcontinues fun conf)
++   (assert-kont k KontStmt this)
++   (with-access::J2SLabel this (loc body)
++      (let* ((endloc (node-endloc body))
++             (name (gensym '%klabel))
++             (y (J2SParam '(ref) '%yield :vtype 'any))
++             (receiver (J2SParam '(ref) '%this :vtype 'any))
++             (resume (J2SArrowKont name (list y receiver)
++                        (J2SBlock (kcall k (J2SStmtExpr (J2SUndefined))))))
++             (decl (J2SLetOpt '(call) name resume))
++             (exit (KontStmt (lambda (n)
++                                (J2SSeq n (J2SReturn #t (J2SKontCall decl) fun)))
++                      this k)))
++         (J2SLetBlock (list decl)
++            (cps body exit r (cons (cons this decl) kbreaks)
++               kcontinues fun conf)))))
++
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SBreak ...                                               */
+ ;*---------------------------------------------------------------------*/

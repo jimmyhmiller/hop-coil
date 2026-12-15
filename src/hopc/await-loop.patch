@@ -1,0 +1,59 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -977,20 +977,25 @@
+ 	    ((SEMICOLON) #f)
+ 	    (else (expression #t #f))))
+       
+-      (let ((loc (token-loc (consume-token! 'for))))
+-	 (push-open-token (consume-token! 'LPAREN))
+-	 (let* ((tok0 (peek-token-type))
+-		(first-part (init-first-part tok0)))
+-	    (case (peek-token-type)
+-	       ((SEMICOLON)
+-		(for-init/test/incr loc
+-		   (or first-part (instantiate::J2SNop (loc loc)))))
+-	       ((in)
+-		(for-in loc first-part))
+-	       ((ID)
+-		(when (eq? (token-value (peek-token)) 'of)
+-		   (for-in loc first-part)))))))
+-   
++      (let* ((loc (token-loc (consume-token! 'for)))
++             (async (and (config-get conf :scheme-host)
++                         (eq? (peek-token-type) 'await))))
++         (when async (consume-any!))
++         (push-open-token (consume-token! 'LPAREN))
++         (let* ((tok0 (peek-token-type))
++                (kind (consume-using! #t))
++                (first-part (unless kind (init-first-part tok0))))
++            (cond
++               (kind (resource-for loc async kind))
++               ((and (eq? (peek-token-type) 'ID)
++                     (eq? (token-value (peek-token)) 'of))
++                (for-in loc first-part async))
++               (async (parse-token-error "Expected of in for await" (peek-token)))
++               ((eq? (peek-token-type) 'in) (for-in loc first-part #f))
++               (else
++                (for-init/test/incr loc
++                   (or first-part (instantiate::J2SNop (loc loc)))))))))
++
+    ;; for (init; test; incr)
+    (define (for-init/test/incr loc init::J2SNode)
+       (consume! 'SEMICOLON)
+@@ -1011,14 +1016,14 @@
+ 		  (body body))))))
+    
+    ;; for (lhs/var x in obj)
+-   (define (for-in loc lhs)
++   (define (for-in loc lhs async)
+       ;; TODO: weed out bad lhs
+       (let* ((tok (consume-any!))
+ 	     (op (cond
+ 		    ((eq? (token-type tok) 'in)
+ 		     'in)
+ 		    ((and (eq? (token-type tok) 'ID) (eq? (token-value tok) 'of))
+-		     'of)
++		     (if async 'await-of 'of))
+ 		    (else
+ 		     (parse-error "Token 'in' or 'of' expectede" tok))))
+ 	     (error-token (peek-token))

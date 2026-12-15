@@ -1,0 +1,102 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -325,10 +325,9 @@
+ ;*    extend-env ...                                                   */
+ ;*---------------------------------------------------------------------*/
+ (define (extend-env::pair-nil env::pair-nil decl::J2SDecl ty)
+-   (let ((old (env-lookup env decl)))
+-      (if (eq? ty 'unknown)
+-	  env
+-	  (cons (cons decl ty) env))))
++   (if (eq? ty 'unknown)
++       env
++       (cons (cons decl ty) env)))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    refine-env ...                                                   */
+@@ -366,19 +365,41 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    env-merge ...                                                    */
+ ;*---------------------------------------------------------------------*/
++(define (env-index env)
++   ;; Environments are persistent association lists. Index the lookup
++   ;; side of large joins once, retaining the first (visible) binding
++   ;; for each declaration. A name is not an identity across scopes.
++   (let loop ((l env) (i 0))
++      (cond
++         ((null? l) #f)
++         ((<fx i 32) (loop (cdr l) (+fx i 1)))
++         (else
++          (let ((index (create-hashtable :size (length env) :eqtest eq?
++                          :hash (lambda (d) (with-access::J2SDecl d (key) key)))))
++             (for-each (lambda (entry)
++                          (let ((decl (car entry)))
++                             (unless (hashtable-get index decl)
++                                (hashtable-put! index decl entry))))
++                env)
++             index)))))
++
+ (define (env-merge::pair-nil left::pair-nil right::pair-nil)
+    
+    (define (merge2 env1 env2)
+-      (filter-map (lambda (entry)
+-		     (let* ((decl (car entry))
+-			    (typl (cdr entry))
+-			    (typf (env-lookup env2 decl))
+-			    (typm (if (eq? typf 'unknown)
+-				      'unknown
+-				      (merge-types typl typf))))
+-			(unless (eq? typm 'unknown)
+-			   (cons decl typm))))
+-	 env1))
++      (let ((index (and (pair? env1) (env-index env2))))
++         (filter-map (lambda (entry)
++                        (let* ((decl (car entry))
++                               (typl (cdr entry))
++                               (typf (if index
++                                         (let ((e (hashtable-get index decl)))
++                                            (if e (cdr e) (env-lookup '() decl)))
++                                         (env-lookup env2 decl)))
++                               (typm (if (eq? typf 'unknown)
++                                         'unknown
++                                         (merge-types typl typf))))
++                           (unless (eq? typm 'unknown)
++                              (if (eq? typl typm) entry (cons decl typm)))))
++            env1)))
+ 
+    (merge2 right (merge2 left right)))
+ 
+@@ -386,10 +407,13 @@
+ ;*    env-override ...                                                 */
+ ;*---------------------------------------------------------------------*/
+ (define (env-override left::pair-nil right::pair-nil)
+-   (append right
+-      (filter (lambda (l)
+-		 (not (assq (car l) right)))
+-	 left)))
++   (let ((index (and (pair? left) (env-index right))))
++      (append right
++         (filter (lambda (l)
++                    (not (if index
++                             (hashtable-get index (car l))
++                             (assq (car l) right))))
++            left))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    node-type-args ...                                               */
+@@ -883,7 +907,14 @@
+ 	 (if (isa? val J2SMethod)
+ 	     (node-type val env ctx)
+ 	     (node-type-fun val (node-type-fun-decl val env ctx) ctx))
+-	 (return 'void (extend-env env this tyf) '()))))
++	 ;; A read-only function declaration has its final type in
++         ;; the declaration itself. A redundant binding would travel
++         ;; through every closure and control-flow join in the scope.
++         (return 'void
++            (if (and (decl-ronly? this) (eq? tyf (env-lookup env this)))
++                env
++                (extend-env env this tyf))
++            '()))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    node-type ::J2SDeclClass ...                                     */

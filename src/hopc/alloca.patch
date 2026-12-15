@@ -1,0 +1,13 @@
+diff --git a/hopscript/array.scm b/hopscript/array.scm
+index 8018d99..6af0658 100644
+--- a/hopscript/array.scm
++++ b/hopscript/array.scm
+@@ -34,7 +34,7 @@
+               "bgl_init_vector")
+ 	   ($js-init-vector-sans-fill::vector (::void* ::long)
+               "bgl_init_vector_sans_fill")
+-	   ($alloca::void* (::long)
++	   (macro $alloca::void* (::long)
+               "alloca"))
+ 
+    (import __hopscript_types

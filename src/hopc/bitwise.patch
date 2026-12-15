@@ -1,0 +1,49 @@
+diff --git a/js2scheme/scheme-ops.scm b/js2scheme/scheme-ops.scm
+index 1bf047f..c36542d 100644
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -43,6 +43,15 @@
+    (with-access::J2SUnary this (loc op type expr)
+       (js-unop loc op type expr mode return ctx)))
+ 
++(define (bit-operand x)
++   ;; The cast stage inserts machine-word casts before bitwise
++   ;; operators. The portable runtime selects Number or BigInt after
++   ;; evaluating both operands, including the full shift count.
++   (if (isa? x J2SCast)
++       (with-access::J2SCast x (type expr)
++          (if (memq type '(int32 uint32)) expr x))
++       x))
++
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-scheme-unary-as ...                                          */
+ ;*---------------------------------------------------------------------*/
+@@ -286,9 +295,11 @@
+ 		 (j2s-as `(negjs (js-tonumeric ,sexp %this)) exp 'any type ctx))))))
+       ((~)
+        ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.4.8
+-       (if (eq? type 'int32)
+-	   (bitnot loc (j2s-scheme expr mode return ctx))
+-	   `(bit-notjs ,(j2s-scheme expr mode return ctx) %this)))
++       (if (context-get ctx :scheme-host)
++           `(bit-notjs ,(j2s-scheme (bit-operand expr) mode return ctx) %this)
++           (if (eq? type 'int32)
++               (bitnot loc (j2s-scheme expr mode return ctx))
++               `(bit-notjs ,(j2s-scheme expr mode return ctx) %this))))
+       ((?.)
+        (error "j2s-unop" "should not be here" (j2s->sexp expr)))
+       (else
+@@ -363,7 +374,12 @@
+ 		    (js-binop loc op left lhs right rhs ctx)))
+ 	      (js-cmp loc op lhs rhs mode return ctx)))
+ 	 ((& ^ BIT_OR >> >>> <<)
+-	  (js-bitop loc op type lhs rhs mode return ctx))
++	  (if (context-get ctx :scheme-host)
++              (let ((l (bit-operand lhs)) (r (bit-operand rhs)))
++                 (with-tmp l r mode return ctx
++                    (lambda (left right)
++                       (js-binop-arithmetic loc op left l right r ctx))))
++              (js-bitop loc op type lhs rhs mode return ctx)))
+ 	 ((OR)
+ 	  (if (eq? type 'bool)
+ 	      `(or ,(j2s-scheme lhs mode return ctx)

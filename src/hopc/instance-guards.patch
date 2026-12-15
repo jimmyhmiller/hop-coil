@@ -1,0 +1,90 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -92,7 +92,9 @@
+       (when (>=fx j2s-verbose 3) (display " " (current-error-port)))
+       ;; main fix point
+       (if (config-get conf :optim-tyflow #f)
+-	  (let ((ctx (cons mode 0)))
++	  ;; Values crossing the Scheme host boundary can have arbitrary
++          ;; prototype chains and a user-defined Symbol.hasInstance.
++          (let ((ctx (cons (if (config-get conf :scheme-host) 'scheme-host mode) 0)))
+ 	     (let loop ((i 1))
+ 		(when (>=fx j2s-verbose 3)
+ 		   (fprintf (current-error-port) "~a." i)
+@@ -1207,8 +1209,21 @@
+ 	       (decl-vtype-add! argumentsp 'arguments ctx)
+ 	       (set! fenv (extend-env fenv argumentsp 'arguments)))
+ 	    (multiple-value-bind (_ envf _)
+-	       (node-type body fenv (cons mode (cdr ctx)))
+-	       (set! %info envf)))
++	       (node-type body fenv
++                  (if (eq? (car ctx) 'scheme-host) ctx (cons mode (cdr ctx))))
++	       ;; A call cannot mutate an immutable binding or a local
++               ;; that is confined to another activation. Propagating the
++               ;; whole exit environment leaks callee parameters and locals
++               ;; into the caller, even across recursive calls. Keep only
++               ;; bindings that can actually carry effects across this edge.
++               (set! %info
++                  (if (eq? (car ctx) 'scheme-host)
++                      (filter (lambda (entry)
++                                 (with-access::J2SDecl (car entry) (writable scope escape)
++                                    (and writable (not (decl-ronly? (car entry)))
++                                         (or escape (memq scope '(global %scope export tls))))))
++                         envf)
++                      envf))))
+ 	 (expr-type-add! this env ctx (funtype this)))))
+ 
+ ;*---------------------------------------------------------------------*/
+@@ -1720,7 +1735,7 @@
+ 			      (set! env (extend-env env decl 'object))))
+ 			'bool)
+ 		       ((instanceof)
+-			(when (isa? rhs J2SRef)
++                        (when (and (not (eq? (car ctx) 'scheme-host)) (isa? rhs J2SRef))
+ 			   (with-access::J2SRef rhs (decl)
+ 			      (set! env (extend-env env decl 'function))))
+ 			'bool)
+@@ -2046,8 +2061,10 @@
+    (define (node-type-one-test test envt enve)
+       (multiple-value-bind (op decl typ ref)
+ 	 (j2s-expr-type-test test)
+-	 (if (or (and (symbol? typ) (j2s-known-type typ)) (isa? typ J2SClass))
+-	     (case op
++	 (if (and (not (and (eq? (car ctx) 'scheme-host)
++                                (memq op '(instanceof !instanceof))))
++                  (or (and (symbol? typ) (j2s-known-type typ)) (isa? typ J2SClass)))
++             (case op
+ 		((== === eq?) (values (extend-env envt decl typ) enve))
+ 		((!= !==) (values envt (extend-env enve decl typ)))
+ 		((instanceof) (values (extend-env envt decl typ) enve))
+@@ -2404,6 +2421,8 @@
+ 		((instanceof)
+ 		 (with-access::J2SExpr ref (type)
+ 		    (cond
++                       ((eq? (car ctx) 'scheme-host)
++                        (call-default-walker))
+ 		       ((or (memq type '(unknown any object)) (eq? typ 'object))
+ 			(call-default-walker))
+ 		       ((type-subtype? type typ)
+@@ -2417,6 +2436,8 @@
+ 		((!instanceof)
+ 		 (with-access::J2SExpr ref (type)
+ 		    (cond
++                       ((eq? (car ctx) 'scheme-host)
++                        (call-default-walker))
+ 		       ((or (memq type '(unknown any object)) (eq? typ 'object))
+ 			(call-default-walker))
+ 		       ((type-subtype? type typ)
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -549,7 +549,9 @@
+        (if (> (context-get ctx :debug 0) 0)
+ 	   `(js-instanceof?/debug %this ',loc
+ 	       ,(box lhs (j2s-type l) ctx) ,(box rhs (j2s-type r) ctx))
+-	   (j2s-instanceof? lhs l rhs r)))
++	   (if (context-get ctx :scheme-host)
++               `(js-instanceof? %this ,lhs ,rhs)
++               (j2s-instanceof? lhs l rhs r))))
+       ((in)
+        (j2s-in? loc lhs rhs ctx))
+       ((+)

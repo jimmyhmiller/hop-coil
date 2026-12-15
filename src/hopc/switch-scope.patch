@@ -1,0 +1,96 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -1379,11 +1379,46 @@
+ 	 (push-open-token (consume-token! 'LPAREN))
+ 	 (let ((key (expression #f #f)))
+ 	    (pop-open-token (consume-token! 'RPAREN))
+-	    (let ((cases (case-block)))
+-	       (instantiate::J2SSwitch
+-		  (loc (token-loc token))
+-		  (key key)
+-		  (cases cases))))))
++            (let* ((cases (case-block))
++                   (loc (token-loc token))
++                   (node (instantiate::J2SSwitch
++                            (loc loc) (key key) (cases cases))))
++               (if (and (config-get conf :scheme-host)
++                        (not (eq? current-mode 'hopscript))
++                        (any case-lexicals? cases))
++                   (case-scope node)
++                   node)))))
++
++   (define (case-lexicals? clause)
++      (with-access::J2SCase clause (body)
++         (with-access::J2SSeq body (nodes)
++            (any (lambda (stmt)
++                    (or (isa? stmt J2SDeclFun)
++                        (and (isa? stmt J2SVarDecls)
++                             (with-access::J2SVarDecls stmt (decls)
++                                (any j2s-let? decls)))))
++               nodes))))
++
++   ;; The discriminant precedes BlockDeclarationInstantiation. Retain
++   ;; it in the outer environment, then initialize all functions before
++   ;; any selector runs. Other bindings start in the TDZ and initialize
++   ;; only when execution actually reaches the declaration.
++   (define (case-scope node)
++      (with-access::J2SSwitch node (key loc cases)
++         (let* ((shared (vector '() '()))
++                (endloc (node-endloc node))
++                (id (gensym '%discriminant))
++                (init (instantiate::J2SDeclInit
++                         (loc loc) (id id) (binder 'let) (val key))))
++            (set! key (J2SUnresolvedRef id))
++            (for-each (lambda (clause)
++                         (with-access::J2SCase clause (body)
++                            (with-access::J2SSeq body (loc nodes)
++                               (set! body (J2SSeq* (block-statements (reverse! nodes) shared))))))
++               (reverse cases))
++            (J2SBlock
++               (instantiate::J2SVarDecls (loc loc) (decls (list init)))
++               (J2SBlock* (append (vector-ref shared 0) (list node)))))))
+ 
+    (define (case-block)
+       (push-open-token (consume-token! 'LBRACE))
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -1999,16 +1999,29 @@
+ ;*    collect-let ...                                                  */
+ ;*---------------------------------------------------------------------*/
+ (define (collect-let::pair-nil nodes::pair-nil mode::symbol)
+-   (append-map (lambda (d)
+-		  (if (isa? d J2SVarDecls)
+-		      (with-access::J2SVarDecls d (decls)
+-			 (filter (lambda (d::J2SDecl)
+-				    (when (j2s-let? d)
+-				       (with-access::J2SDecl d (scope)
+-					  (unless (eq? d 'loop)
+-					     d))))
+-			    decls))
+-		      '()))
++   (append-map
++      (lambda (node)
++         (cond
++            ((isa? node J2SVarDecls)
++             (with-access::J2SVarDecls node (decls)
++                (filter j2s-let? decls)))
++            ((isa? node J2SSwitch)
++             ;; A synthetic block around the switch owns the bindings
++             ;; of the direct clause statements, including on fallthrough.
++             (with-access::J2SSwitch node (cases)
++                (append-map (lambda (clause)
++                               (with-access::J2SCase clause (body)
++                                  (if (isa? body J2SBlock)
++                                      '()
++                                      (with-access::J2SSeq body (nodes)
++                                         ;; Every clause can be skipped, even if
++                                         ;; a closure referring to it escapes.
++                                         (let ((bindings (collect-let nodes mode)))
++                                            (for-each (lambda (d) (decl-usage-add! d 'uninit))
++                                               bindings)
++                                            bindings)))))
++                   cases)))
++            (else '())))
+       nodes))
+ 
+ ;*---------------------------------------------------------------------*/

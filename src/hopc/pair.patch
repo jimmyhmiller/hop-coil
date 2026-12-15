@@ -1,0 +1,18 @@
+diff --git a/hopscript/property_expd.sch b/hopscript/property_expd.sch
+index 0d2b351..63722fe 100644
+--- a/hopscript/property_expd.sch
++++ b/hopscript/property_expd.sch
+@@ -1452,11 +1452,11 @@
+ 		     (aux (gensym 'aux))
+ 		     (len (length args)))
+ 		  `(let ()
+-		      (pragma ,(format "char ~a[PAIR_SIZE * ~a]; obj_t ~a = BNIL, ~a;"
++		      (pragma ,(format "struct bgl_pair ~a[~a]; obj_t ~a = BNIL, ~a;"
+ 				  stk len p aux))
+ 		      ,@(map (lambda (v i)
+ 				`(begin
+-				    (pragma ,(format "~a = BPAIR(&(~a[~a * PAIR_SIZE])); SET_CDR( ~a, ~a ); ~a = ~a" aux stk i aux p p aux))
++				    (pragma ,(format "~a = BPAIR(&(~a[~a])); SET_CDR( ~a, ~a ); ~a = ~a" aux stk i aux p p aux))
+ 				    (set-car! (pragma::pair ,(symbol->string p)) ,v)))
+ 			   (reverse args)
+ 			   (iota len))

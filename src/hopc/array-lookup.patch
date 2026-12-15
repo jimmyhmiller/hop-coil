@@ -1,0 +1,12 @@
+--- a/js2scheme/scheme-array.scm
++++ b/js2scheme/scheme-array.scm
+@@ -71,7 +71,8 @@
+       (when (isa? field J2SString)
+ 	 (with-access::J2SString field (val)
+ 	    (cond
+-	       ((string=? val "isArray")
++	       ;; The host checks the actual callee before using IsArray.
++               ((and (not (context-get ctx :scheme-host)) (string=? val "isArray"))
+ 		(when (=fx (length args) 1)
+ 		   (let ((tmp (gensym 'tmp)))
+ 		      `(let ((,tmp ,(j2s-scheme (car args) mode return ctx)))

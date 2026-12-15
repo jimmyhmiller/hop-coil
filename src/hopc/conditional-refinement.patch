@@ -1,0 +1,34 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -2035,7 +2035,13 @@
+ 	  (with-access::J2SBinary test (lhs rhs)
+ 	     (multiple-value-bind (nenvt nenve)
+ 		(node-type-test lhs envt enve)
+-		(node-type-test rhs nenvt nenve)))
++                ;; Reaching the right operand implies the left was
++                ;; true. Failure, on the other hand, may come from
++                ;; either operand. In particular the false branch of
++                ;; typeof x === "object" && x !== null includes strings.
++                (multiple-value-bind (right-true right-false)
++                   (node-type-test rhs nenvt nenvt)
++                   (values right-true (env-merge nenve right-false)))))
+ 	  (node-type-one-test test envt enve)))
+ 
+    (with-trace 'j2s-tyflow (format "node-type ::J2SIf ~a" (cdr ctx))
+@@ -2314,11 +2320,11 @@
+ 		((isa? lhs J2SBool)
+ 		 (with-access::J2SBool lhs (val)
+ 		    (if val rhs (J2SBool #f))))
+-		((isa? rhs J2SBool)
+-		 ;; no reduction can be applied if val is false, see
+-		 ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.7.3
+-		 (with-access::J2SBool rhs (val)
+-		    (if val lhs this)))
++                ;; A truthy operand need not be the boolean true.
++                ;; x && true returns a boolean when x is truthy.
++                ((and (isa? rhs J2SBool) (eq? (j2s-type lhs) 'bool))
++                 (with-access::J2SBool rhs (val)
++                    (if val lhs this)))
+ 		(else
+ 		 this))))
+ 	 ((OR)

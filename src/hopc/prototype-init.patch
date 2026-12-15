@@ -1,0 +1,73 @@
+--- a/js2scheme/ast.scm
++++ b/js2scheme/ast.scm
+@@ -517,6 +517,10 @@
+ 	   (class J2SDataPropertyInit::J2SPropertyInit
+ 	      (val::J2SExpr (info '("ast"))))
+ 	   
++           ;; Only a literal __proto__: value production changes the
++           ;; prototype. A computed name can fold to the same string.
++           (final-class J2SProtoPropertyInit::J2SDataPropertyInit)
++
+ 	   (final-class J2SMethodPropertyInit::J2SDataPropertyInit
+ 	      (inlinecachevar (default #f)))
+ 	   
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3919,7 +3919,14 @@
+ 				 (expr (assig-expr #f #f #f))))))
+ 		     (else
+ 		      (let* ((loc (token-loc token))
+-			     (val (case (peek-token-type)
++			     (prototype-init
++                              (and (config-get conf :scheme-host)
++                                   (not (eq? (token-type token) 'LBRACKET))
++                                   (eq? (peek-token-type) ':)
++                                   (isa? tokname J2SString)
++                                   (with-access::J2SString tokname (val)
++                                      (string=? val "__proto__"))))
++                             (val (case (peek-token-type)
+ 				     ((COMMA RBRACE)
+ 				      (if (memq (token-type token) '(ID type))
+ 					  (instantiate::J2SUnresolvedRef
+@@ -3944,10 +3951,11 @@
+ 				     (else
+ 				      (parse-token-error "Unexpected token"
+ 					 (peek-token))))))
+-			 (instantiate::J2SDataPropertyInit
+-			    (loc loc)
+-			    (name tokname)
+-			    (val val)))))))))
++                         (if prototype-init
++                             (instantiate::J2SProtoPropertyInit
++                                (loc loc) (name tokname) (val val))
++                             (instantiate::J2SDataPropertyInit
++                                (loc loc) (name tokname) (val val))))))))))
+ 
+       (push-open-token (consume-token! 'LBRACE))
+       (if (eq? (peek-token-type) 'RBRACE)
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3320,7 +3320,11 @@
+ 			     ((isa? i J2SDataPropertyInit)
+ 			      (with-access::J2SDataPropertyInit i (loc name val)
+ 				 (cond
+-				    ((is-proto? name)
++				    ((isa? i J2SProtoPropertyInit)
++                                     `(js-host-literal-prototype ,tmp
++                                         ,(j2s-scheme val mode return ctx)))
++                                    ((and (not (context-get ctx :scheme-host))
++                                          (is-proto? name))
+ 				     ;; __proto__ field is special during
+ 				     ;; initialization, it must be assigned
+ 				     ;; using the generic js-put! function
+--- a/js2scheme/scheme-utils.scm
++++ b/js2scheme/scheme-utils.scm
+@@ -1009,7 +1009,7 @@
+ 		      ,val ,mode %this ',loc)
+ 		  `(js-put/debug! ,obj ,(box prop typrop ctx)
+ 		      ,val ,mode %this ',loc)))
+-	     ((equal? propstr "__proto__")
++	     ((and (not (context-get ctx :scheme-host)) (equal? propstr "__proto__"))
+ 	      `(js-setprototypeof ,obj ,val %this "js2scheme"))
+ 	     ((and (isa? tyobj J2SRecord)
+ 		   propstr

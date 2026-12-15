@@ -1,0 +1,12 @@
+--- a/js2scheme/classutils.scm
++++ b/js2scheme/classutils.scm
+@@ -203,7 +203,8 @@
+ ;*    j2s-class-property-constructor? ...                              */
+ ;*---------------------------------------------------------------------*/
+ (define (j2s-class-property-constructor? prop::J2SPropertyInit)
+-   (when (isa? prop J2SMethodPropertyInit)
++   (when (and (isa? prop J2SMethodPropertyInit)
++              (with-access::J2SPropertyInit prop (computed-key) (not computed-key)))
+       (with-access::J2SMethodPropertyInit prop (name)
+ 	 (let loop ((name name))
+ 	    (cond

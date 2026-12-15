@@ -1,0 +1,135 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -169,6 +169,8 @@
+ 		(env (append decls vars lets hds))
+ 		(genv (list %this %dummy))
+ 		(scope (config-get conf :bind-global '%scope)))
++            (when (config-get conf :scheme-linked)
++               (set! env (append (module-imports loc conf) env)))
+ 	    (when (pair? lets)
+ 	       (for-each (lambda (d::J2SDecl)
+ 			    (with-access::J2SDecl d (scope export)
+@@ -200,6 +202,8 @@
+                (when (config-get conf :commonjs-export #f)
+ 		  (commonjs-export this (find-decl 'module env)))
+ 	       (resolve-type this env conf)
++               (when (config-get conf :scheme-linked)
++                  (module-bindings! this env conf))
+ 	       (for-each (lambda (d)
+ 			    (with-access::J2SDecl d (scope id)
+ 			       (when (eq? scope 'unbound)
+@@ -210,6 +214,47 @@
+                    (resolve-class-private-fields this #f))
+ 	       (resolve-exports this env conf)))))
+    this)
++
++;; The linker owns module resolution. Imports are immutable declarative
++;; bindings, even when the exporting declaration is mutable. Resolve the
++;; lexical reference before replacing its read so nested scopes, eval and
++;; assignment expressions use the normal symbol pass.
++(define-walk-method (module-refs! this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (module-refs! this::J2SRef)
++   (with-access::J2SRef this (loc decl)
++      (with-access::J2SDecl decl (scope id)
++         (if (eq? scope 'module-import)
++             (J2SHopCall (J2SHopRef 'js-host-module-read)
++                (J2SString (symbol->string id)))
++             this))))
++
++(define (module-imports loc conf)
++   (map (lambda (name)
++           (instantiate::J2SDecl
++              (loc loc)
++              (id (string->symbol name))
++              (binder 'let)
++              (scope 'module-import)
++              (writable #f)))
++      (config-get conf :scheme-imports '())))
++
++;; Keep the actual declarations alive. This boundary in the emitted
++;; Scheme separates environment instantiation from user statements.
++;; The linker puts each expression in a getter, including its TDZ check.
++(define (module-bindings! program::J2SProgram env conf)
++   (with-access::J2SProgram program (nodes decls loc)
++      (define (reference name)
++         (let ((decl (find-decl (string->symbol name) env)))
++            (unless decl (error "module-binding" "missing declaration" name))
++            (instantiate::J2SRef (loc loc) (decl decl))))
++      (let ((refs (map reference (config-get conf :scheme-exports '()))))
++         (for-each module-refs! decls)
++         (set! nodes
++            (cons (J2SStmtExpr
++                     (J2SHopCall* (J2SHopRef 'js-host-module-environment) refs))
++                  (map! module-refs! nodes))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    commonjs-export ...                                              */
+@@ -1018,9 +1063,9 @@
+ 	     =>
+ 	     (lambda (decl)
+ 		(if (eq? id 'this)
+-		    (instantiate::J2SThis
+-		       (loc loc)
+-		       (decl decl))
++                    (if (config-get conf :scheme-linked)
++                        (instantiate::J2SUndefined (loc loc))
++                        (instantiate::J2SThis (loc loc) (decl decl)))
+ 		    (instantiate::J2SGlobalRef
+ 		       (id id)
+ 		       (loc loc)
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -176,7 +176,8 @@
+ 		   (if (and (not (isa? this J2SDeclExtern)) (in-eval? return))
+ 		       `(js-decl-eval-put! %scope ,(j2s-decl-name this ctx)
+ 			   ,value ,(strict-mode? mode) %this)
+-		       (if (js-need-global? this scope mode)
++		       (if (and (js-need-global? this scope mode)
++                                (not (config-get (context-conf ctx) :scheme-linked)))
+ 			   `(,def ,ident
+ 			       (let ((%%tmp ,value))
+ 				  (js-define %this %scope
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -395,7 +395,8 @@
+ 				;; to a variable declared with #unspecified
+ 				;; in global-declfun
+ 				`(define ,scmid
+-				    ,(if (js-need-global? this scope mode)
++				    ,(if (and (js-need-global? this scope mode)
++                                             (not (config-get (context-conf ctx) :scheme-linked)))
+ 					 `(js-bind! %this ,scope
+ 					     ,(j2s-decl-name this ctx)
+ 					     :configurable #f
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -5211,7 +5211,8 @@
+       ;; disable hopscript var binders, and force let at beginning of blocks
+       (hopscript-let! node mode)
+       ;; treates top-level await import-dynamic as require
+-      (unless (eq? (config-get conf :target-language #f) 'javascript)
++      (unless (or (config-get conf :scheme-host)
++                  (eq? (config-get conf :target-language #f) 'javascript))
+ 	 (hopscript-async-import! node mode))
+       (unless (memq mode '(strict hopscript ecmascript6 ecmascript2017))
+ 	 (unless (config-get conf :es6-let #f)
+--- a/js2scheme/topasync.scm
++++ b/js2scheme/topasync.scm
+@@ -54,8 +54,13 @@
+ 	     nodes)
+ 	 (let* ((id (gensym 'async))
+ 		(endloc loc)
+-		(fun (async-fun (J2SArrow id '() (J2SBlock* nodes)))))
+-	    (set! nodes (list (J2SCall fun))))))
++                ;; Module declarations and their live getters must be
++                ;; instantiated before execution of the async body.
++                (linked (config-get args :scheme-linked))
++                (body (if linked (cdr nodes) nodes))
++                (fun (async-fun (J2SArrow id '() (J2SBlock* body)))))
++            (set! nodes (append (if linked (list (car nodes)) '())
++                           (list (J2SCall fun)))))))
+    this)
+ 
+ ;*---------------------------------------------------------------------*/

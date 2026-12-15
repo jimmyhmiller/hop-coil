@@ -1,0 +1,104 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -209,7 +209,9 @@
+ 			       (when (eq? scope 'unbound)
+ 				  (set! decls (cons d decls)))))
+ 		  genv)
+-	       (resolve-class-private-fields this #f)
++               (if (config-get conf :scheme-host)
++                   (resolve-host-private! this '())
++                   (resolve-class-private-fields this #f))
+ 	       (resolve-exports this env conf)))))
+    this)
+ 
+@@ -2434,6 +2436,90 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve-class-private-fields ...                                 */
+ ;*---------------------------------------------------------------------*/
++;; Private names are lexical identities, never string property keys.
++;; Allocate all bindings before resolving any computed names or bodies.
++;; Heritage is resolved in the *outer* private environment.
++(define-walk-method (resolve-host-private! this::J2SNode env)
++   (call-default-walker))
++
++;; A direct eval inherits the private environments at the call site.
++;; Resolve every reference against these actual bindings, and defer
++;; failure until after evaluation of the callee and arguments.
++(define-walk-method (resolve-host-private! this::J2SCall env)
++   (with-access::J2SCall this (fun args loc)
++      (if (and (isa? fun J2SHopRef)
++               (with-access::J2SHopRef fun (id) (eq? id 'js-host-eval-body))
++               (pair? args) (pair? (cdr args)))
++          (with-handler
++             (lambda (e)
++                (if (isa? e &io-parse-error)
++                    (begin (set! args (list (J2SBool #f))) this)
++                    (raise e)))
++             (call-default-walker)
++             ;; Flag only packets validated in a private context. The
++             ;; standalone Script grammar has no enclosing private names.
++             (set! args (cons* (car args) (J2SBool (pair? env)) (cdr args)))
++             this)
++          (call-default-walker))))
++
++(define-walk-method (resolve-host-private! this::J2SClass env)
++   (with-access::J2SClass this (elements super private-environment name inferred-name)
++      (resolve-host-private! super env)
++      (let ((owner (cond (name (symbol->string! name))
++                         ((string? inferred-name) inferred-name)
++                         (else "anonymous")))
++            (own (create-hashtable :weak 'open-string))
++            (id (if private-environment (car private-environment) (gensym '%private)))
++            (count 0))
++         (for-each
++            (lambda (el)
++               (with-access::J2SClassElement el (prop private-key static)
++                  (with-access::J2SPropertyInit prop (name)
++                     (when (isa? name J2SString)
++                        (with-access::J2SString name (private val)
++                           (when private
++                              (let ((ref (hashtable-get own val)))
++                                 (unless ref
++                                    (set! ref `(js-host-private-ref ,id ,count ,val ,owner ,static))
++                                    (hashtable-put! own val ref)
++                                    (set! count (+fx count 1)))
++                                 (set! private-key ref))))))))
++            elements)
++         (when (>fx count 0)
++            (set! private-environment (list id `(make-vector ,count #f))))
++         (let ((inner (if private-environment (cons own env) env)))
++            (for-each (lambda (el) (resolve-host-private! el inner)) elements))))
++   this)
++
++(define (host-private-ref expr env)
++   (if (not (isa? expr J2SString))
++       expr
++       (with-access::J2SString expr (val private loc)
++          (if (not private)
++              expr
++              (let ((key (any (lambda (scope) (hashtable-get scope val)) env)))
++                 (unless key
++                    (raise
++                       (instantiate::&io-parse-error
++                          (proc "hopc (symbol)")
++                          (msg "undeclared private name")
++                          (obj val)
++                          (fname (cadr loc))
++                          (location (caddr loc)))))
++                 (instantiate::J2SPragma (loc loc) (expr key)))))))
++
++(define-walk-method (resolve-host-private! this::J2SAccess env)
++   (call-default-walker)
++   (with-access::J2SAccess this (field)
++      (set! field (host-private-ref field env)))
++   this)
++
++(define-walk-method (resolve-host-private! this::J2SBinary env)
++   (call-default-walker)
++   (with-access::J2SBinary this (op lhs)
++      (when (eq? op 'in) (set! lhs (host-private-ref lhs env))))
++   this)
++
+ (define-walk-method (resolve-class-private-fields this::J2SNode clazz)
+    (call-default-walker))
+ 

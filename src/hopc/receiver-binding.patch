@@ -1,0 +1,27 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -1524,8 +1524,9 @@
+ 			      (loc loc)
+ 			      (src fun-src)
+ 			      (generator #t)
++                              (lexical-arguments (config-get conf :scheme-host #f))
+ 			      (name (symbol-append name '*))
+-			      (mode 'strict)
++                              (mode (if (config-get conf :scheme-host) mode 'strict))
+ 			      (body body))))
+ 		   (set! body
+ 		      (J2SBlock
+--- a/js2scheme/this.scm
++++ b/js2scheme/this.scm
+@@ -77,7 +77,10 @@
+    (with-access::J2SFun this (mode body params id loc thisp)
+       (when (eq? mode 'normal)
+ 	 (let ((nbody (this! body)))
+-	    (when (this? nbody)
++	    ;; Arrows and their internal async continuations have no
++            ;; receiver of their own. Visit nested functions without
++            ;; inserting a second binding for the captured receiver.
++            (when (and (isa? thisp J2SDecl) (not (isa? this J2SArrow)) (this? nbody))
+ 	       (with-access::J2SDecl thisp (vtype)
+ 		  (set! vtype 'any))
+ 	       (set! body

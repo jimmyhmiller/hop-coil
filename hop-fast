@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+export FAST_ROOT="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
+hop="$FAST_ROOT/out/js/hop"
+if [ ! -x "$hop/bin/hopc" ]; then
+    echo 'Run bench/js/setup.sh first to build Hopc.' >&2
+    exit 1
+fi
+export DYLD_LIBRARY_PATH="$hop/lib/hop/3.7.0${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export LIBRARY_PATH="$DYLD_LIBRARY_PATH:/opt/homebrew/lib:/opt/homebrew/opt/libuv/lib:/opt/homebrew/opt/openssl@4/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export CPATH="/opt/homebrew/opt/libuv/include:/opt/homebrew/include${CPATH:+:$CPATH}"
+make -s -C "$FAST_ROOT" build/hop-optimize
+level=-Ox
+case "${1:-}" in
+    -O[0-9]|-Ox) level="$1"; shift ;;
+esac
+exec "$hop/bin/hopc" "$level" --safe --bigloo="$FAST_ROOT/src/hopc/bigloo-fast" "$@"

@@ -1,0 +1,66 @@
+diff --git a/js2scheme/scheme-ops.scm b/js2scheme/scheme-ops.scm
+index 1bf047f..daed42f 100644
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -2235,19 +2235,17 @@
+ 		(/js left right))))))
+ 
+    (define (divbx lhs rhs tl tr)
+-      (let ((bitrsh (j2s-exp2bx rhs mode return ctx))
+-	    (left (j2s-scheme lhs mode return ctx)))
+-	 (cond
+-	    ((and (eq? tl 'bigint) (eq? tr 'bigint))
+-	     (if bitrsh
+-		 `(bit-rshbx ,left ,bitrsh)
+-		 `(/bx ,left ,(j2s-scheme rhs mode return ctx))))
+-	    ((eq? tr 'bigint)
+-	     (if bitrsh
+-		 `(bit-rshjsbx ,left ,bitrsh %this)
+-		 `(/jsbx ,left ,(j2s-scheme rhs mode return ctx) %this)))
+-	    (else
+-	     `(/bxjs ,left ,(j2s-scheme rhs mode return ctx) %this)))))
++      ;; JS BigInt division truncates toward zero and remainder follows
++      ;; the dividend's sign. Shifts and masks disagree for negatives.
++      (let* ((left (j2s-scheme lhs mode return ctx))
++             (right (j2s-scheme rhs mode return ctx)))
++         (cond
++            ((and (eq? tl 'bigint) (eq? tr 'bigint))
++             `(/bx ,left ,right))
++            ((eq? tr 'bigint)
++             `(/jsbx ,left ,right %this))
++            (else
++             `(/bxjs ,left ,right %this)))))
+ 
+    (define (divjs left right tl tr)
+       (cond
+@@ -2380,19 +2378,17 @@
+       (if (eq? totype 'uint32) 'integer 'number))
+    
+    (define (%bx lhs rhs tl tr mode return ctx)
+-      (let ((bitrsh (j2s-exp2bx rhs mode return ctx))
+-	    (left (j2s-scheme lhs mode return ctx)))
+-	 (cond
+-	    ((and (eq? tl 'bigint) (eq? tr 'bigint))
+-	     (if bitrsh
+-		 `(bit-maskxn ,left ,bitrsh)
+-		 `(remainderbx ,left ,(j2s-scheme rhs mode return ctx))))
+-	    ((eq? tr 'bigint)
+-	     (if bitrsh
+-		 `(bit-masknn ,left ,bitrsh %this)
+-		 `(%$$NX ,left ,(j2s-scheme rhs mode return ctx) %this)))
+-	    (else
+-	     `(%$$XN ,left ,(j2s-scheme rhs mode return ctx) %this)))))
++      ;; JS BigInt division truncates toward zero and remainder follows
++      ;; the dividend's sign. Shifts and masks disagree for negatives.
++      (let* ((left (j2s-scheme lhs mode return ctx))
++             (right (j2s-scheme rhs mode return ctx)))
++         (cond
++            ((and (eq? tl 'bigint) (eq? tr 'bigint))
++             `(remainderbx ,left ,right))
++            ((eq? tr 'bigint)
++             `(%$$NX ,left ,right %this))
++            (else
++             `(%$$XN ,left ,right %this)))))
+ 
+    (let ((tl (j2s-type lhs))
+ 	 (tr (j2s-type rhs)))

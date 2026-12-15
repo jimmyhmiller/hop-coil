@@ -1,0 +1,127 @@
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -197,17 +197,27 @@
+       (let ((opt 0)
+ 	    (req 0))
+ 	 (for-each (lambda (p)
+-		      (if (or (not (isa? p J2SDeclInit))
+-			      (with-access::J2SDeclInit p (val)
+-				 (nodefval? val)))
+-			  (set! req (+fx req 1))
++		      (if (and
++                            ;; Function.length ends at the first default.
++                            ;; Rest protocols count one extra for the array.
++                            (or (=fx opt 0)
++                                (isa? p J2SDeclRest)
++                                (not (context-get ctx :scheme-host)))
++                            (or (not (isa? p J2SDeclInit))
++                                (and (not (context-get ctx :scheme-host))
++                                     (with-access::J2SDeclInit p (val)
++                                        (nodefval? val)))))
++                          (set! req (+fx req 1))
+ 			  (set! opt (+fx opt 1))))
+ 	    params)
+ 	 (values req opt)))
+    
+    (with-access::J2SFun this (vararg params argumentsp name)
+       (multiple-value-bind (req opt)
+-	 (count-params params)
++         (count-params (if (and (eq? vararg 'arguments) (pair? params)
++                                (isa? (car (last-pair params)) J2SDeclRest))
++                           (take params (-fx (length params) 1))
++                           params))
+ 	 (cond
+ 	    ((eq? vararg 'arguments)
+ 	     (with-access::J2SDeclArguments argumentsp (alloc-policy usage)
+@@ -487,9 +497,11 @@
+ 			     (,(j2s-arguments-object-id) #f)
+ 			     ,@(map (lambda (a i)
+ 				       `(,(j2s-scheme a mode return ctx)
+-					 (if (<fx ,i ,(j2s-arguments-length-id))
+-					     (vector-ref ,(j2s-arguments-stack-id) ,i)
+-					     (js-undefined))))
++					 ,(if (isa? a J2SDeclRest)
++                                      `(js-host-rest-vector ,(j2s-arguments-stack-id) ,i)
++                                      `(if (<fx ,i ,(j2s-arguments-length-id))
++                                          (vector-ref ,(j2s-arguments-stack-id) ,i)
++                                          (js-undefined)))))
+ 				  params
+ 				  (iota (length params))))
+ 			 ,body)))
+@@ -525,7 +537,7 @@
+ 	       (jsfun-strict-vararg-body fun body id arguments mode return ctx)
+ 	       loc))))
+ 
+-   (with-access::J2SFun this (loc vararg mode params generator name decl)
++   (with-access::J2SFun this (loc vararg mode params generator name decl argumentsp)
+       (let* ((id (if decl
+ 		     (j2s-decl-fast-id decl ctx)
+ 		     (and (context-get ctx :function-nice-name #f) name)))
+@@ -538,8 +550,11 @@
+ 		      (lonly-vararg-lambda this id body))
+ 		     ((or (fun-stack-vararg? this) (fun-lazy-vararg? this))
+ 		      (stack-vararg-lambda this id body))
+-		     ((eq? mode 'normal)
+-		      (sloppy-vararg-lambda this id body))
++		     ((and (eq? mode 'normal)
++                           (or (not argumentsp)
++                               (with-access::J2SDeclArguments argumentsp ((amode mode))
++                                  (eq? amode 'normal))))
++                      (sloppy-vararg-lambda this id body))
+ 		     (else
+ 		      (strict-vararg-lambda this id body)))))
+ 	 (epairify-deep loc fun))))
+@@ -690,6 +705,16 @@
+ ;*---------------------------------------------------------------------*/
+ (define (jsfun-strict-vararg-body this::J2SFun body id arguments mode return ctx)
+    
++   (define (bind-parameters argumentsp params mode loc)
++      (map (lambda (p i)
++              (let ((init (if (isa? p J2SDeclRest)
++                              `(js-host-rest-vector ,(j2s-arguments-stack-id) ,i)
++                              (let ((v (J2SAccess (J2SRef argumentsp)
++                                          (J2SNumber/type 'uint32 (fixnum->uint32 i)))))
++                                 (j2s-arguments-ref v mode return ctx)))))
++                 (epairify loc (list (j2s-decl-scm-id p ctx) init))))
++         params (iota (length params))))
++
+    (define (optim-arguments-prelude argumentsp params body)
+       (with-access::J2SDeclArguments argumentsp (alloc-policy argid mode loc)
+ 	 (let ((%len (j2s-arguments-length-id)))
+@@ -698,27 +723,16 @@
+ 		     ,(if (eq? alloc-policy 'lazy)
+ 			  #f
+ 			  `(js-strict-arguments %this ,(j2s-arguments-stack-id)))))
+-		(let (,@(map (lambda (p i)
+-				(let ((v (J2SAccess (J2SRef argumentsp)
+-					    (J2SNumber/type 'uint32 (fixnum->uint32 i)))))
+-				   (list (j2s-decl-scm-id p ctx)
+-				      (j2s-arguments-ref v mode return ctx))))
+-			   params (iota (length params))))
+-		   ,body)))))
+-   
++                (let ,(bind-parameters argumentsp params mode loc)
++                   ,body)))))
++
+    (define (strict-arguments-prelude argumentsp params body)
+-      `(let ((&len (vector-length ,(j2s-arguments-stack-id)))
+-	     (,(j2s-arguments-object-id) (js-strict-arguments %this ,(j2s-arguments-stack-id))))
+-	  (let (,@(map (lambda (param i)
+-			  (with-access::J2SDecl param (loc)
+-			     (let ((v (J2SAccess (J2SRef argumentsp)
+-					 (J2SNumber/type 'uint32 (fixnum->uint32 i)))))
+-				(epairify loc
+-				   `(,(j2s-decl-scm-id param ctx)
+-				     ,(j2s-arguments-ref v mode return ctx))))))
+-		     params (iota (length params))))
+-	     ,body)))
+-   
++      (with-access::J2SDeclArguments argumentsp (loc)
++         `(let ((&len (vector-length ,(j2s-arguments-stack-id)))
++                (,(j2s-arguments-object-id) (js-strict-arguments %this ,(j2s-arguments-stack-id))))
++             (let ,(bind-parameters argumentsp params mode loc)
++                ,body))))
++
+    (with-access::J2SFun this (params argumentsp)
+       (if (context-get ctx :optim-arguments)
+ 	  (optim-arguments-prelude argumentsp params body)

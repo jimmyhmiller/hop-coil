@@ -1,0 +1,287 @@
+--- a/js2scheme/scheme-class.scm
++++ b/js2scheme/scheme-class.scm
+@@ -161,7 +161,7 @@
+ 	 (cla (gensym 'class))
+ 	 (res (gensym 'res)))
+       (with-access::J2SClass clazz (decl)
+-	 (if (plain-class? clazz decl)
++	 (if (and (not (context-get ctx :scheme-host)) (plain-class? clazz decl))
+ 	     (with-access::J2SNew this (loc)
+ 		`(let* ((,cla ,(if decl
+ 				   (j2s-scheme (J2SRef decl) mode return ctx)
+@@ -259,8 +259,14 @@
+ 	    (j2s-scheme-bind-class-method prop obj mode return ctx))))
+    
+    (define (class-prototype this::J2SClass %super)
+-      (with-access::J2SClass this (super)
++      (with-access::J2SClass this (super prepared)
+ 	 (cond
++            ((and (pair? prepared) (not (isa? (car prepared) J2SUndefined)))
++             (j2s-scheme (car prepared) mode return ctx))
++            ((and (context-get ctx :scheme-host) (isa? super J2SUndefined))
++             '(js-host-literal-object))
++            ((and (context-get ctx :scheme-host) (isa? super J2SNull))
++             '(js-host-null-object))
+ 	    ((isa? super J2SUndefined)
+ 	     `(with-access::JsGlobalObject %this (js-object)
+ 		 (js-new0 %this js-object)))
+@@ -378,14 +384,114 @@
+ 		,@(filter-map (lambda (m) (bind-prototype this proto m)) elements)
+ 		,clazz))))
+    
++   ;; In the portable Scheme ABI the host supplies [[Construct]].
++   ;; Keep the method bodies and their lexical environments in Scheme.
++   ;; A hidden new-target formal must never be part of JS arguments.
++   (define (host-key m)
++      (with-access::J2SClassElement m (prop)
++         (with-access::J2SPropertyInit prop (name computed-key)
++            (when computed-key
++               (list computed-key (j2s-scheme-class-propname name mode return ctx))))))
++
++   (define (host-member m clazz proto)
++      (with-access::J2SClassElement m (prop static initializer private-key)
++         (when (and (eq? initializer 'none)
++                    (or static (not (j2s-class-property-constructor? prop))))
++            (let* ((obj (if static clazz proto))
++                   (ctx (new-compiler-context ctx :home-object obj)))
++               (with-access::J2SPropertyInit prop (name computed-key)
++                  (let ((k (or computed-key (j2s-scheme-class-propname name mode return ctx))))
++                     (cond
++                        (private-key
++                         (let ((id private-key))
++                            (if (isa? prop J2SMethodPropertyInit)
++                                (with-access::J2SMethodPropertyInit prop (val)
++                                   `(js-host-private-method ,id ,(j2s-scheme val mode return ctx) 1))
++                                (with-access::J2SAccessorPropertyInit prop (get set)
++                                   (if (isa? get J2SFun)
++                                       `(js-host-private-method ,id ,(j2s-scheme get mode return ctx) 2)
++                                       `(js-host-private-method ,id ,(j2s-scheme set mode return ctx) 3))))))
++                        ((isa? prop J2SMethodPropertyInit)
++                         (with-access::J2SMethodPropertyInit prop (val)
++                            `(js-host-class-method ,obj ,k ,(j2s-scheme val mode return ctx))))
++                        ((isa? prop J2SAccessorPropertyInit)
++                         (with-access::J2SAccessorPropertyInit prop (get set)
++                            `(js-bind! %this ,obj ,k
++                                :get ,(when get (j2s-scheme get mode return ctx))
++                                :set ,(when set (j2s-scheme set mode return ctx))
++                                :enumerable #f :configurable #t)))
++                        (else #f))))))))
++
++   (define (host-class this super ctor)
++      (with-access::J2SClass this (name loc endloc elements constrsize inferred-name prepared private-environment (base super))
++         (let* ((derived (not (isa? base J2SUndefined)))
++                (target (or derived (class-new-target? this)))
++                (clazz (class-class-id this))
++                (proto (class-prototype-id this))
++                (keys (append (if (and private-environment (null? prepared))
++                             (list private-environment) '())
++                         (filter-map host-key elements)))
++                (proc (when ctor
++                         (with-access::J2SClassElement ctor (prop)
++                            (with-access::J2SDataPropertyInit prop (val) val))))
++                (arity (cond
++                          (proc (j2s-function-arity proc ctx))
++                          (derived '(js-function-arity 0 0 'arguments))
++                          (else '(js-function-arity 0 0))))
++                (fn (cond
++                       (proc (ctor->lambda proc this mode return
++                                (new-compiler-context ctx :home-object proto) derived))
++                       (derived
++                        `(lambda (this new-target args)
++                            (set! this (js-super-apply (js-class-parent ,clazz)
++                                          new-target args))
++                            ,@(j2s-scheme-init-instance-properties this mode return ctx)
++                            this))
++                       (else
++                        `(lambda (this)
++                            ,@(j2s-scheme-init-instance-properties this mode return ctx)
++                            this)))))
++            `(letrec* ((,proto ,(class-prototype this super))
++                       (,clazz (js-make-class %this ,fn ,arity
++                                  (js-function-info
++                                     :name ,(if name (class-info-name this)
++                                                (if (string? inferred-name) inferred-name ""))
++                                     :start ,(caddr loc)
++                                     :end ,(+fx 1 (caddr endloc))
++                                     :new-target ,target)
++                                  :prototype ,proto
++                                  :__proto__ ,super
++                                  :derived ,derived
++                                  :constrsize ,constrsize))
++                         ,@keys)
++                ,@(if (symbol? inferred-name)
++                      `((js-host-infer-name ,inferred-name ,clazz)) '())
++                ,@(filter-map (lambda (m) (host-member m clazz proto)) elements)
++                ,@(if name `((set! ,(j2s-class-id this ctx) ,clazz)) '())
++                ,@(host-brand elements clazz #t)
++                ,@(host-group-fields
++                     (filter-map (lambda (m)
++                                    (with-access::J2SClassElement m (static initializer)
++                                       (when (and static (not (eq? initializer 'none)))
++                                          (host-initialize m clazz mode return ctx))))
++                        elements))
++                ,clazz))))
++
+    (define (let-super this::J2SClass proc)
++      (with-access::J2SClass this (name prepared)
++         (if (and name (null? prepared) (context-get ctx :scheme-host))
++             `(let ((,(j2s-class-id this ctx) (js-make-let)))
++                 ,(let-heritage this proc))
++             (let-heritage this proc))))
++
++   (define (let-heritage this::J2SClass proc)
+       (with-access::J2SClass this (super)
+ 	 (cond
+ 	    ((isa? super J2SUndefined)
+ 	     (proc #f))
+ 	    ((isa? super J2SNull)
+ 	     (proc #f))
+-	    ((not (j2s-class-methods-use-super? this))
++	    ((or (context-get ctx :scheme-host) (not (j2s-class-methods-use-super? this)))
+ 	     `(let ((%super ,(j2s-scheme super mode return ctx)))
+ 		 ,(proc '%super)))
+ 	    ((j2s-class-super-val this)
+@@ -431,6 +537,8 @@
+ 	 (let-super this
+ 	    (lambda (%super)
+ 	       (cond
++                  ((context-get ctx :scheme-host)
++                   (host-class this %super ctor))
+ 		  (ctor
+ 		   (with-access::J2SClassElement ctor (prop)
+ 		      (with-access::J2SDataPropertyInit prop (val)
+@@ -518,13 +626,64 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-scheme-init-instance-properties ...                          */
+ ;*---------------------------------------------------------------------*/
++;; A getter/setter pair shares a single brand, installed before any
++;; field initializer. Methods themselves are created once per class.
++(define (host-brand elements obj static?)
++   (let ((seen '()))
++      (filter-map
++         (lambda (el)
++            (with-access::J2SClassElement el (private-key static initializer)
++               (when (and (eq? static static?) (eq? initializer 'none)
++                          private-key (not (memq private-key seen)))
++                  (set! seen (cons private-key seen))
++                  `(js-host-private-add ,obj ,private-key))))
++         elements)))
++
++;; A field or block is a strict zero-argument method with a fresh
++;; receiver binding. An immediate Scheme call needs no JS function
++;; allocation. Computed keys are shared by all invocations.
++(define (host-initialize el obj mode return ctx)
++   (with-access::J2SClassElement el (prop initializer private-key static clazz)
++      (with-access::J2SDataPropertyInit prop (name val computed-key)
++         (if (and private-key (eq? initializer 'empty))
++             `(js-host-private-defaults ,obj ,(cadr private-key) ,(caddr private-key) 1)
++             (let* ((home (if static obj (class-prototype-id clazz)))
++                    (method (new-compiler-context ctx :home-object home))
++                    (body (if (eq? initializer 'empty)
++                              '(js-undefined)
++                              `(js-host-initialize ,(jsfun->lambda val 'strict return method #t) ,obj))))
++                (if (eq? initializer 'block)
++                    body
++                    `(js-host-class-field ,obj
++                        ,(or private-key computed-key
++                             (j2s-scheme-class-propname name mode return ctx))
++                        ,body ,(eq? initializer 'named-field))))))))
++
++;; Adjacent private fields without an initializer have no intervening
++;; user code. Stop at every computed value, public field, or block.
++(define (host-group-fields inits)
++   (let loop ((inits inits) (rev '()))
++      (if (null? inits)
++          (reverse! rev)
++          (let ((init (car inits)) (prev (and (pair? rev) (car rev))))
++             (if (and (pair? init) (eq? (car init) 'js-host-private-defaults)
++                      (pair? prev) (eq? (car prev) 'js-host-private-defaults)
++                      (eq? (cadr init) (cadr prev)) (eq? (caddr init) (caddr prev))
++                      (=fx (cadddr init) (+fx (cadddr prev) (list-ref prev 4))))
++                 (begin
++                    (set-car! (cddddr prev) (+fx 1 (list-ref prev 4)))
++                    (loop (cdr inits) rev))
++                 (loop (cdr inits) (cons init rev)))))))
++
+ (define (j2s-scheme-init-instance-properties this::J2SClass mode return ctx)
+    
+    (define (bind-class-property el)
+-      (with-access::J2SClassElement el (prop usage static)
++      (with-access::J2SClassElement el (prop usage static initializer)
+ 	 (cond
+ 	    (static
+ 	     #f)
++            ((not (eq? initializer 'none))
++             (host-initialize el 'this mode return ctx))
+ 	    ((isa? prop J2SMethodPropertyInit)
+ 	     #f)
+ 	    ((isa? prop J2SAccessorPropertyInit)
+@@ -551,7 +710,8 @@
+ 	     #f))))
+    
+    (with-access::J2SClass this (elements)
+-      (filter-map bind-class-property elements)))
++      (append (host-brand elements 'this #f)
++         (host-group-fields (filter-map bind-class-property elements)))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-scheme-class-call-super ...                                  */
+@@ -630,7 +790,16 @@
+ 	 (with-access::J2SClass context ((ctxsuper super) need-super-check)
+ 	    (let ((super (or super ctxsuper)))
+ 	       (cond
+-		  ((isa? super J2SRef)
++		  ((context-get ctx :scheme-host)
++                   (let ((parent `(js-class-parent ,(class-class-id context))))
++                      `(begin
++                          (set! this (js-init-this
++                                        (js-super-call ,parent new-target
++                                           ,@(j2s-scheme args mode return ctx))
++                                        this))
++                          ,@(j2s-scheme-init-instance-properties context mode return ctx)
++                          this)))
++                  ((isa? super J2SRef)
+ 		   (with-access::J2SRef super (decl)
+ 		      (let loop ((d decl))
+ 			 (cond
+@@ -921,7 +1090,11 @@
+       (with-access::J2SFun dup (body idthis loc thisp params loc new-target)
+ 	 (with-access::J2SBlock body (loc endloc nodes)
+ 	    (cond
+-	       ((and (symbol? super) (j2s-scheme-need-super-check? dup))
++	       ((and super (context-get ctx :scheme-host))
++                ;; The host passes the uninitialized sentinel as this.
++                (with-access::J2SDecl thisp (binder) (set! binder 'let))
++                (decl-usage-add! thisp 'uninit))
++               ((and (symbol? super) (j2s-scheme-need-super-check? dup))
+ 		(with-access::J2SClass clazz (need-super-check)
+ 		   (set! need-super-check #t))
+ 		(when (> (bigloo-warning) 1)
+@@ -953,11 +1126,22 @@
+ 				     clazz mode return ctx))))
+ 		      body)))))
+ 	 
+-	 (when (class-new-target? clazz)
+-	    (set! new-target 'argument)
+-	    (set! params (cons (new-target-param loc) params))))
+-   
+-      (jsfun->lambda dup mode return ctx #t)))
++         (cond
++            ((context-get ctx :scheme-host)
++             (let ((target (or super (class-new-target? clazz))))
++                (when target (set! new-target 'argument))
++                (match-case (jsfun->lambda dup mode return ctx #t)
++                   ((?op (?receiver . ?formals) . ?exprs)
++                    `(,op (,receiver ,@(if target '(new-target) '()) ,@formals)
++                        ,(if super
++                             `(js-derived-result (begin ,@exprs) this)
++                             `(begin ,@exprs))))
++                   (else (error "hopc" "Invalid class procedure" idthis)))))
++            (else
++             (when (class-new-target? clazz)
++                (set! new-target 'argument)
++                (set! params (cons (new-target-param loc) params)))
++             (jsfun->lambda dup mode return ctx #t))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    super-ctor->lambda ...                                           */

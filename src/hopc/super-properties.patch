@@ -1,0 +1,119 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -480,6 +480,31 @@
+       (with-access::J2SDecl decl (scope id vtype export)
+ 	 (let ((sexp (j2s-ref-sans-cast this mode return ctx)))
+ 	    (j2s-as sexp this vtype type ctx)))))
++
++;; The lookup base belongs to the method's original home object.
++;; GetThisBinding precedes the key expression. GetSuperBase follows
++;; it and the resulting reference survives an intervening RHS.
++(define-walk-method (host-super-refs* this::J2SNode) (call-default-walker))
++(define-walk-method (host-super-refs* this::J2SSuper) (list this))
++
++(define (host-super-access? lhs::J2SAccess)
++   (with-access::J2SAccess lhs (obj) (isa? obj J2SSuper)))
++
++(define (host-super-reference access::J2SAccess mode return ctx read-write? proc)
++   (with-access::J2SAccess access (obj field)
++      (with-access::J2SSuper obj (decl loc)
++         (let ((receiver (gensym '%receiver))
++               (base (gensym '%base))
++               (key (gensym '%key))
++               (raw (gensym '%raw))
++               (home (context-get ctx :home-object #f)))
++            (unless home
++               (j2s-scheme-error "super" "Missing method home object" obj))
++            `(let* ((,receiver (js-let-ref ,(j2s-decl-scm-id decl ctx) 'this ',loc %this))
++                    (,raw ,(j2s-property-scheme field mode return ctx))
++                    (,base (js-class-parent ,home))
++                    (,key ,(if read-write? `(js-host-reference ,base ,raw) raw)))
++                ,(proc base key receiver))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-scheme ::J2SSuper ...                                        */
+@@ -1780,7 +1805,12 @@
+ 	     (with-access::J2SAccess lhs (obj field cache cspecs (loca loc))
+ 		(epairify loc
+ 		   (cond
+-		      ((eq? (j2s-type obj) 'vector)
++		      ((and (context-get ctx :scheme-host) (isa? obj J2SSuper))
++                       (host-super-reference lhs mode return ctx #f
++                          (lambda (base key receiver)
++                             `(js-host-super-put ,base ,key ,receiver
++                                 ,(j2s-scheme rhs mode return ctx) ,(strict-mode? mode)))))
++                      ((eq? (j2s-type obj) 'vector)
+ 		       (j2s-vector-set! this mode return ctx))
+ 		      ((eq? (j2s-type obj) 'jsvector)
+ 		       (j2s-jsvector-set! this mode return ctx))
+@@ -2641,7 +2671,32 @@
+       (epairify-deep loc
+ 	 (let loop ((lhs lhs))
+ 	    (cond
+-	       ((isa? lhs J2SAccess)
++               ((and (context-get ctx :scheme-host) (isa? lhs J2SWithRef))
++                ;; Capture the reference and its current value before
++                ;; evaluating the RHS. It can change the environment.
++                (with-access::J2SWithRef lhs (id withs expr)
++                   (let ((key (& id (context-program ctx)))
++                         (prev (gensym '%before)))
++                      (let lookup ((scopes withs))
++                         (if (null? scopes)
++                             (loop expr)
++                             (let ((base (car scopes)))
++                                `(if (js-host-with-has ,base ,key)
++                                     (let ((,prev (js-host-with-get ,base ,key ,(strict-mode? mode))))
++                                        (js-host-with-set ,base ,key
++                                           ,(js-binop2 loc op type (J2SHopRef prev) rhs mode return ctx)
++                                           ,(strict-mode? mode)))
++                                     ,(lookup (cdr scopes)))))))))
++	       ((and (context-get ctx :scheme-host) (isa? lhs J2SAccess)
++                     (host-super-access? lhs))
++                (host-super-reference lhs mode return ctx #t
++                   (lambda (base key receiver)
++                      (let ((prev (gensym '%prev)))
++                         `(let ((,prev (js-host-super-get ,base ,key ,receiver)))
++                             (js-host-super-put ,base ,key ,receiver
++                                ,(js-binop2 loc op type (J2SHopRef prev) rhs mode return ctx)
++                                ,(strict-mode? mode)))))))
++               ((isa? lhs J2SAccess)
+ 		(access-assigop op lhs rhs))
+ 	       ((and (isa? lhs J2SRef) (not (isa? lhs J2SThis)))
+ 		(if (and (eq? op '+)
+@@ -2895,8 +2950,12 @@
+ 	 `(js-object-inline-ref ,(j2s-scheme obj mode return ctx) ,idx)))
+ 
+    (with-access::J2SAccess this (loc obj field cache cspecs type)
+-      (epairify-deep loc 
++      (epairify-deep loc
+ 	 (cond
++            ((and (context-get ctx :scheme-host) (isa? obj J2SSuper))
++             (host-super-reference this mode return ctx #f
++                (lambda (base key receiver)
++                   `(js-host-super-get ,base ,key ,receiver))))
+ 	    ((and (isa? (j2s-type obj) J2SRecord)
+ 		  (isa? field J2SString)
+ 		  (with-access::J2SString field (val)
+@@ -3420,14 +3479,15 @@
+ 					    :configurable #t))))))
+ 			     (else
+ 			      (with-access::J2SAccessorPropertyInit i (loc name get set)
+-				 (epairify loc
+-				    `(js-bind! %this ,tmp
+-					,(j2s-propname name)
+-					:get ,(j2s-scheme get mode return ctx)
+-					:set ,(j2s-scheme set mode return ctx)
+-					:writable #t
++                                 (let ((method (new-compiler-context ctx :home-object tmp)))
++                                    (epairify loc
++                                       `(js-bind! %this ,tmp
++                                          ,(j2s-propname name)
++                                          :get ,(j2s-scheme get mode return method)
++                                          :set ,(j2s-scheme set mode return method)
++                                          :writable #t
+ 					:enumerable #t
+-					:configurable #t))))))
++					:configurable #t)))))))
+ 		     inits)
+ 		,tmp))))
+    

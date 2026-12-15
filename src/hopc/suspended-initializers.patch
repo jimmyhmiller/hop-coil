@@ -1,0 +1,13 @@
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -1130,7 +1130,9 @@
+ 					(when (isa? d J2SDeclInit)
+ 					   (with-access::J2SDeclInit d (loc val)
+ 					      (J2SStmtExpr
+-						 (J2SAssig (J2SRef nd)
++						 ;; Splitting a declaration across a suspension
++                                                 ;; still initializes the binding exactly once.
++                                                 (J2SInit (J2SRef nd)
+ 						    (j2s-alpha val olds news))))))
+ 			    decls ndecls))
+ 		 (anodes (map (lambda (n) (j2s-alpha n olds news)) nodes)))

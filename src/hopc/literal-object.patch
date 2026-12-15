@@ -1,0 +1,19 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3330,9 +3330,13 @@
+ 		       (elements (subvector (cdr ,omap) ,@vals)))))))))
+    
+    (define (new->jsobj loc inits)
+-      (let ((tmp (gensym)))
+-	 `(with-access::JsGlobalObject %this (js-object)
+-	     (let ((,tmp ,(j2s-new loc 'js-object '())))
++      ;; Object literals always use %Object.prototype%, even when
++      ;; the script has replaced the global Object constructor.
++      (let ((tmp (gensym))
++            (host? (context-get ctx :scheme-host)))
++         `(with-access::JsGlobalObject %this ,(if host? '() '(js-object))
++             (let ((,tmp ,(if host? '(js-host-literal-object)
++                              (j2s-new loc 'js-object '()))))
+ 		,@(map (lambda (i)
+ 			  (cond
+ 			     ((isa? i J2SDataPropertyInit)

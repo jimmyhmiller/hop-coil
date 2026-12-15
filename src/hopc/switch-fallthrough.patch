@@ -1,0 +1,13 @@
+--- a/js2scheme/scheme-switch.scm
++++ b/js2scheme/scheme-switch.scm
+@@ -351,7 +351,9 @@
+    (with-access::J2SSwitch this (cases)
+       (every (lambda (n)
+ 		(with-access::J2SCase n (body)
+-		   (break? body this (isa? n J2SDefault))))
++                   ;; A default in the middle can still fall through.
++                   (break? body this (and (isa? n J2SDefault)
++                                          (eq? n (car (last-pair cases)))))))
+ 	 cases)))
+ 
+ ;*---------------------------------------------------------------------*/

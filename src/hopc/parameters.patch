@@ -1,0 +1,38 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -4239,16 +4239,30 @@
+ ;*    destructure-fun-params ...                                       */
+ ;*---------------------------------------------------------------------*/
+ (define (destructure-fun-params params::pair-nil args::pair-nil body::J2SBlock)
+-   (if (find (lambda (a) (isa? a J2SObjInit)) args)
++   (if (find (lambda (a) (or (isa? a J2SObjInit) (isa? a J2SArray))) args)
+        (with-access::J2SBlock body (loc nodes)
+ 	  (let* ((decls (append-map (lambda (p a)
+ 				       (cond
+ 					  ((not a)
+ 					   '())
+-					  ((isa? a J2SUnresolvedRef)
+-					   '())
+-					  (else
+-					   (j2s-destructure a p #t))))
++                                          ((or (isa? a J2SArray) (isa? a J2SObjInit))
++                                           ;; Produce the pattern input once, even for
++                                           ;; an empty pattern with no consumers.
++                                           (with-access::J2SExpr a (loc)
++                                              (let ((tmp (instantiate::J2SDeclInit
++                                                            (binder 'let)
++                                                            (loc loc)
++                                                            (id (gensym '%pattern))
++                                                            (val (J2SUndefined)))))
++                                                 (with-access::J2SDeclInit tmp (val)
++                                                    (set! val (instantiate::J2SDProducer
++                                                                 (loc loc)
++                                                                 (size (destructure-count a))
++                                                                 (decl tmp)
++                                                                 (type (if (isa? a J2SArray) 'array 'any))
++                                                                 (expr (J2SRef p)))))
++                                                 (cons tmp (j2s-destructure a tmp #t)))))
++                                          (else '())))
+ 			   params args))
+ 		 (vdecls (instantiate::J2SVarDecls
+ 			    (loc loc)

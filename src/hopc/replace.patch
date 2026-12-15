@@ -1,0 +1,180 @@
+diff --git a/hopscript/stringliteral.scm b/hopscript/stringliteral.scm
+index 96676f7..0e35435 100644
+--- a/hopscript/stringliteral.scm
++++ b/hopscript/stringliteral.scm
+@@ -3865,22 +3865,21 @@
+ (define (js-jsstring-replace-regexp-funN this::obj rx::regexp
+ 	   lastindex::long global::bool replacevalue %this)
+    
++   ;; PCRE omits trailing unmatched groups. Build the callback arguments
++   ;; backwards so the whole match precedes captures, offset and input.
+    (define (matches-n->string-list l::long r::vector s::bstring enc)
+-      (let ((res (list (vector-ref r 0) this)))
+-	 (let loop ((i 0))
+-	    (cond
+-	       ((=fx i l)
+-		res)
+-	       ((>=fx (vector-ref r (*fx i 2)) 0)
+-		(let ((s (js-substring/enc s
+-			    (vector-ref r (*fx i 2))
+-			    (vector-ref r (+fx (*fx i 2) 1))
+-			    enc %this)))
+-		   (set! res (cons s res))
+-		   (loop (+fx i 1))))
+-	       (else
+-		(set! res (cons (& "") res))
+-		(loop (+fx i 1)))))))
++      (let* ((start (vector-ref r 0))
++             (offset (if enc (utf8-codeunit-length (substring s 0 start)) start)))
++         (let loop ((i (maxfx (-fx l 1) (regexp-capture-count rx)))
++                    (res (list offset this)))
++            (if (<fx i 0)
++                res
++                (let* ((j (*fx i 2))
++                       (v (if (or (>=fx i l) (<fx (vector-ref r j) 0))
++                              (js-undefined)
++                              (js-substring/enc s (vector-ref r j)
++                                 (vector-ref r (+fx j 1)) enc %this))))
++                   (loop (-fx i 1) (cons v res)))))))
+ 
+    (define (adjust-regexp-match-positions! %this)
+       (with-access::JsGlobalObject %this (js-regexp-positions)
+@@ -3889,69 +3888,10 @@
+ 	    (when (>=fx (*fx (+fx clen 1) 2) (vector-length r))
+ 	       (set! js-regexp-positions (make-vector (* (+fx clen 1) 2)))))))
+ 
+-   (define (apply-match %this fun this l r s enc)
+-      (case l
+-	 ((1)
+-	  (js-call1 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0)
+-		(vector-ref r 1)
+-		enc
+-		%this)))
+-	 ((2)
+-	  (js-call2 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0) (vector-ref r 1) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 2) (vector-ref r 3) enc %this)))
+-	 ((3)
+-	  (js-call3 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0) (vector-ref r 1) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 2) (vector-ref r 3) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 4) (vector-ref r 5) enc %this)))
+-	 ((4)
+-	  (js-call4 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0) (vector-ref r 1) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 2) (vector-ref r 3) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 4) (vector-ref r 5) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 6) (vector-ref r 7) enc %this)))
+-	 ((5)
+-	  (js-call5 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0) (vector-ref r 1) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 2) (vector-ref r 3) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 4) (vector-ref r 5) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 6) (vector-ref r 7) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 8) (vector-ref r 9) enc %this)))
+-	 ((6)
+-	  (js-call6 %this replacevalue (js-undefined)
+-	     (js-substring/enc s
+-		(vector-ref r 0) (vector-ref r 1) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 2) (vector-ref r 3) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 4) (vector-ref r 5) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 6) (vector-ref r 7) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 8) (vector-ref r 9) enc %this)
+-	     (js-substring/enc s
+-		(vector-ref r 10) (vector-ref r 11) enc %this)))
+-	 (else
+-	  (js-apply %this replacevalue (js-undefined)
+-	     (matches-n->string-list l r s enc)))))
+-   
++   (define (apply-match l r s enc)
++      (js-apply %this replacevalue (js-undefined)
++         (matches-n->string-list l r s enc)))
++
+    (with-access::JsGlobalObject %this (js-regexp js-array js-regexp-positions)
+       (adjust-regexp-match-positions! %this)
+       (let* ((s (js-jsstring->string this))
+@@ -3962,14 +3902,13 @@
+ 	     (let ((l (pregexp-match-n-positions! rx s r 0 len)))
+ 		(if (<=fx l 0)
+ 		    this
+-		    (let ((r js-regexp-positions))
++		    (let ((end (vector-ref r 1)))
+ 		       (js-jsstring-append3
+ 			  (js-substring/enc s 0 (vector-ref r 0) enc %this)
+ 			  (js-tojsstring
+-			     (apply-match %this replacevalue
+-				(js-undefined) l r s enc)
++			     (apply-match l r s enc)
+ 			     %this)
+-			  (js-substring/enc s (vector-ref r 1) len enc %this)))))
++			  (js-substring/enc s end len enc %this)))))
+ 	     (let loop ((i 0)
+ 			(res (& "")))
+ 		(let ((l (pregexp-match-n-positions! rx s r i len)))
+@@ -3982,23 +3921,24 @@
+ 			  (else
+ 			   (js-jsstring-append res
+ 			      (js-substring/enc s i len enc %this))))
+-		       (let ((v (js-tojsstring
+-				   (apply-match %this replacevalue
+-				      (js-undefined) l r s enc)
++		       (let ((start (vector-ref r 0))
++                             (end (vector-ref r 1)))
++                          (let ((v (js-tojsstring
++				   (apply-match l r s enc)
+ 				   %this)))
+ 			  (cond
+-			     ((>fx (vector-ref r 1) i)
+-			      (loop (vector-ref r 1)
++			     ((>fx end i)
++			      (loop end
+ 				 (js-jsstring-append3 res
+ 				    (js-substring/enc s
+-				       i (vector-ref r 0) enc %this)
++				       i start enc %this)
+ 				    v)))
+ 			     ((<fx i len)
+ 			      (loop (+fx i 1)
+ 				 (js-jsstring-append
+ 				    (js-jsstring-append res
+ 				       (js-substring/enc s
+-					  i (vector-ref r 0) enc
++					  i start enc
+ 					  %this))
+ 				    (js-jsstring-append
+ 				       v
+@@ -4006,11 +3946,12 @@
+ 					  %this)))))
+ 			     (else
+ 			      (js-jsstring-append3 res
+-				 (js-substring/enc s i (vector-ref r 0) enc
++				 (js-substring/enc s i start enc
+ 				    %this)
+-				 v)))))))))))
++				 v))))))))))))
+ 
+ ;*---------------------------------------------------------------------*/
++
+ ;*    js-jsstring-replace-regexp-fun1 ...                              */
+ ;*    -------------------------------------------------------------    */
+ ;*    http://www.ecma-international.org/ecma-262/5.1/#sec-15.5.4.11    */

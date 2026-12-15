@@ -1,0 +1,217 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -323,6 +323,178 @@
+ 		  (set! conf (config-add conf :type-annotations #t)))
+ 	       (set! current-mode mode)))))
+ 
++   ;; Explicit resource management. Only recognize the contextual words
++   ;; in a statement list or a for head. In particular, "using[i]" is an
++   ;; access and "for (using of xs)" assigns to an existing variable.
++   (define (consume-using! for?)
++      (define (after-token test)
++         (let* ((previous *previous-token-type*)
++                (tok (consume-any!))
++                (res (test)))
++            (unless res
++               (token-push-back! tok)
++               (set! *previous-token-type* previous))
++            res))
++      (define (binding? async?)
++         (and (eq? (peek-token-type) 'ID)
++              (not (at-new-line-token?))
++              (or async? (not for?)
++                  (not (eq? (peek-token-value) 'of))
++                  ;; The binding "of" must have an initializer.
++                  (let* ((previous *previous-token-type*)
++                         (tok (consume-any!))
++                         (init? (eq? (peek-token-type) '=)))
++                     (token-push-back! tok)
++                     (set! *previous-token-type* previous)
++                     init?))))
++      (and (config-get conf :scheme-host)
++           (cond
++              ((peek-token-id? 'using)
++               (and (after-token (lambda () (binding? #f))) 'sync))
++              ((eq? (peek-token-type) 'await)
++               (and (after-token
++                       (lambda ()
++                          (and (peek-token-id? 'using)
++                               (not (at-new-line-token?))
++                               (after-token (lambda () (binding? #t))))))
++                    'async))
++              (else #f))))
++
++   ;; Record just the declarations in this parser. The enclosing statement
++   ;; list supplies one shared stack, including when control leaves before
++   ;; the first declaration. Do not add scopes to other blocks.
++   (define resource-declarations '())
++
++   (define (resource-decls loc kind for?)
++      (let loop ((decls '()))
++         (let* ((token (consume-token! 'ID))
++                (id (token-value token))
++                (value (if (and for? (null? decls) (peek-token-id? 'of))
++                           (J2SUndefined)
++                           (begin
++                              (consume! '=)
++                              (assig-expr for? #f #f))))
++                (decl (instantiate::J2SDeclInit
++                         (loc (token-loc token)) (id id) (writable #f)
++                         (binder 'let) (val value)))
++                (rest (cons decl decls)))
++            (if (eq? (peek-token-type) 'COMMA)
++                (begin (consume-any!) (loop rest))
++                (let ((node (instantiate::J2SVarDecls
++                               (loc loc) (decls (reverse! rest)))))
++                   (unless for? (consume-statement-semicolon! "using" loc))
++                   (set! resource-declarations
++                      (cons (cons node kind) resource-declarations))
++                   node)))))
++
++   (define (resource-statement source?)
++      (let* ((loc (token-loc (peek-token)))
++             (kind (consume-using! #f)))
++         (cond
++            (kind (resource-decls loc kind #f))
++            (source? (source-element))
++            (else (statement)))))
++
++   (define (register-resources! entry stack)
++      (with-access::J2SVarDecls (car entry) (decls)
++         (for-each
++            (lambda (d)
++               (with-access::J2SDeclInit d (loc id val)
++                  (let ((expr (if (and (host-anonymous? val)
++                                       (not (host-name-class! val (symbol->string id))))
++                                  (J2SHopCall (J2SHopRef 'js-host-infer-name)
++                                     (J2SString (symbol->string id)) val)
++                                  val)))
++                     (set! val (J2SHopCall (J2SHopRef 'js-resource-use)
++                                  (J2SUnresolvedRef stack) expr
++                                  (J2SBool (eq? (cdr entry) 'async)))))))
++            decls)))
++
++   (define (resource-nodes loc endloc nodes)
++      (let ((entries (and (pair? resource-declarations)
++                          (filter-map (lambda (n) (assq n resource-declarations)) nodes))))
++         (if (pair? entries)
++             (let* ((stack (gensym '%resources))
++                    (async? (any (lambda (e) (eq? (cdr e) 'async)) entries)))
++                (define (call id)
++                   (J2SHopCall (J2SHopRef id) (J2SUnresolvedRef stack)))
++                (define (handler)
++                   (let ((reason (gensym '%failure)))
++                      (J2SCatch
++                         (instantiate::J2SDecl (loc loc) (id reason) (binder 'param))
++                         (J2SBlock
++                            (J2SStmtExpr
++                               (J2SHopCall (J2SHopRef 'js-resource-fail)
++                                  (J2SUnresolvedRef stack) (J2SUnresolvedRef reason)))))))
++                (define (dispose)
++                   (let ((step (call 'js-resource-step)))
++                      (J2SBlock
++                         (if async?
++                             (J2SWhile step
++                                (J2SBlock
++                                   (J2STry
++                                      (J2SBlock
++                                         (J2SStmtExpr
++                                            (instantiate::J2SYield
++                                               (loc loc) (generator #f) (await #t)
++                                               (expr (call 'js-resource-pending)))))
++                                      (handler))))
++                             (J2SStmtExpr step))
++                         (J2SStmtExpr (call 'js-resource-finish)))))
++                (for-each (lambda (e)
++                             (register-resources! e stack)
++                             (set! resource-declarations (remq! e resource-declarations)))
++                   entries)
++                ;; Keep directives on the original program or function.
++                (let loop ((rest nodes))
++                   (if (and (pair? rest) (isa? (car rest) J2SStmtExpr)
++                            (with-access::J2SStmtExpr (car rest) (expr)
++                               (isa? expr J2SString)))
++                       (cons (car rest) (loop (cdr rest)))
++                       (list
++                          (instantiate::J2SVarDecls
++                             (loc loc)
++                             (decls (list
++                                       (instantiate::J2SDeclInit
++                                          (loc loc) (binder 'let) (id stack)
++                                          (val (J2SHopCall (J2SHopRef 'js-resource-start)))))))
++                          (instantiate::J2STry
++                             (loc loc) (%info 'resource-cleanup)
++                             (body (J2SBlock* rest)) (catch (handler)) (finally (dispose)))))))
++             nodes)))
++
++   (define (resource-for loc async kind)
++      (let* ((decls (resource-decls loc kind #t))
++             (endloc loc))
++         (cond
++            ((peek-token-id? 'of)
++             ;; Parse with the actual binding for the RHS temporal dead
++             ;; zone. Iteration assigns a fresh temporary before entering
++             ;; the per-iteration resource scope.
++             (let ((loop (for-in loc decls async))
++                   (item (gensym '%resource)))
++                (with-access::J2SForIn loop (lhs body)
++                   (with-access::J2SVarDecls lhs ((bindings decls))
++                      (with-access::J2SDeclInit (car bindings) (val)
++                         (set! val (J2SUnresolvedRef item))))
++                   (set! lhs (instantiate::J2SVarDecls
++                                (loc loc)
++                                (decls (list (instantiate::J2SDeclInit
++                                                (loc loc) (id item) (binder 'let)
++                                                (val (J2SUndefined)))))))
++                   (set! body (J2SBlock* (resource-nodes loc endloc (list decls body)))))
++                loop))
++            (async (parse-token-error "Expected of in for await" (peek-token)))
++            (else
++             ;; Preserve the statement position of the loop for
++             ;; labels parsed outside the synthetic lifetime scope.
++             (let* ((loop (for-init/test/incr loc (instantiate::J2SNop (loc loc))))
++                    (position (list loop)))
++                (instantiate::J2SBlock
++                   (loc loc) (endloc endloc)
++                   (%info (cons 'resource-loop position))
++                   (nodes (resource-nodes loc endloc (cons decls position)))))))))
++
+    (define (source-elements::J2SBlock)
+       (let loop ((rev-ses '())
+ 		 (first #t))
+@@ -339,9 +511,9 @@
+ 			  (instantiate::J2SBlock
+ 			     (loc loc)
+ 			     (endloc endloc)
+-			     (nodes nodes))))))
++			     (nodes (resource-nodes loc endloc nodes)))))))
+ 	     (let* ((tok (peek-token))
+-		    (el (source-element)))
++		    (el (resource-statement #t)))
+ 		(cond
+ 		   ((eq? el 'source-map)
+ 		    (loop rev-ses #f))
+@@ -1403,10 +1575,19 @@
+ 	 (cond
+ 	    ((eq? next-token-type  ':)
+ 	     (consume-any!)
+-	     (instantiate::J2SLabel
+-		(loc (token-loc id-token))
+-		(id (token-value id-token))
+-		(body (statement))))
++             (let ((stmt (single-statement)))
++                (define (label body)
++                   (instantiate::J2SLabel
++                      (loc (token-loc id-token)) (id (token-value id-token))
++                      (body body)))
++                (if (and (isa? stmt J2SBlock)
++                         (with-access::J2SBlock stmt (%info)
++                            (and (pair? %info) (eq? (car %info) 'resource-loop))))
++                    (with-access::J2SBlock stmt (%info)
++                       (let ((position (cdr %info)))
++                          (set-car! position (label (car position))))
++                       stmt)
++                    (label stmt))))
+ 	    ((eq? (token-value id-token) 'async)
+ 	     (cond
+ 		((eq? next-token-type 'function)

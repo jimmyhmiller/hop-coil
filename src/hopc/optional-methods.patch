@@ -1,0 +1,70 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1797,6 +1797,55 @@
+ 			,@self
+ 			,@(packargs (j2s-scheme args mode return ctx))))))))))
+ 
++   ;; A member reference retains its base across the optional call.
++   ;; Read both the base and its property once and defer arguments until
++   ;; every preceding optional guard, including the callee guard, passed.
++   (define (host-optional-method access::J2SAccess protocol args loc)
++      (define (invoke access receiver)
++         (let ((fn (gensym '%optional)))
++            `(let ((,fn ,(j2s-scheme access mode return ctx)))
++                (if (js-null-or-undefined? ,fn)
++                    (js-undefined)
++                    ,(if (eq? protocol 'spread)
++                         `(js-apply-array %this ,fn ,receiver
++                             ,(j2s-host-array-spread args mode return ctx))
++                         (call-unknown-function 'direct (J2SHopRef fn)
++                            (list receiver) args))))))
++      (define (replace-guard chain guard ref)
++         (with-access::J2SAccess chain (obj)
++            (duplicate::J2SAccess chain
++               (obj (if (eq? chain guard)
++                        ref
++                        (replace-guard obj guard ref))))))
++      (let ((base (gensym '%receiver))
++            (guard (get-optional-chaining access)))
++         (if (isa? guard J2SAccess)
++             (with-access::J2SAccess guard (obj)
++                (with-access::J2SUnary obj (expr)
++                   `(let ((,base ,(j2s-scheme expr mode return ctx)))
++                       (if (js-null-or-undefined? ,base)
++                           (js-undefined)
++                           ,(host-optional-method
++                               (replace-guard access guard (J2SHopRef base))
++                               protocol args loc)))))
++             (with-access::J2SAccess access (obj)
++                (if (isa? obj J2SSuper)
++                    (with-access::J2SSuper obj (decl)
++                       (invoke access (j2s-decl-scm-id decl ctx)))
++                    `(let ((,base ,(j2s-scheme obj mode return ctx)))
++                        ,(invoke (duplicate::J2SAccess access
++                                    (obj (J2SHopRef base)))
++                           base)))))))
++
++   (define (optional-member fun)
++      (with-access::J2SUnary fun (expr)
++         (let loop ((node expr))
++            (cond
++               ((isa? node J2SAccess) node)
++               ((isa? node J2SParen)
++                (with-access::J2SParen node (expr) (loop expr)))
++               (else #f)))))
++
+    (define (call-chaining-function protocol fun::J2SUnary thisargss args)
+       (with-access::J2SCall this (loc fun)
+ 	 (let ((tmp (gensym '%tmp)))
+@@ -1858,7 +1907,10 @@
+       (let loop ((fun fun))
+ 	 (epairify loc
+ 	    (cond
+-	       ((j2s-chaining? fun)
++	       ((and (context-get ctx :scheme-host)
++                     (j2s-chaining? fun) (optional-member fun))
++                => (lambda (access) (host-optional-method access protocol args loc)))
++               ((j2s-chaining? fun)
+ 		(call-chaining-function protocol fun
+ 		   (j2s-scheme thisargs mode return ctx) args))
+ 	       ((and (isa? fun J2SAccess) (get-optional-chaining fun))

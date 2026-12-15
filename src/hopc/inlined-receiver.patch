@@ -1,0 +1,15 @@
+--- a/js2scheme/inline-common.scm
++++ b/js2scheme/inline-common.scm
+@@ -344,8 +344,11 @@
+ ;*    simple-argument? ...                                             */
+ ;*---------------------------------------------------------------------*/
+ (define (simple-argument? this::J2SExpr)
++   ;; A receiver is immutable but its name is rebound by every
++   ;; ordinary function. Substitution into a closure would capture
++   ;; the callee's this. Let inline-args bind the outer value once.
+    (or (simple-literal? this)
+-       (when (isa? this J2SRef)
++       (when (and (isa? this J2SRef) (not (isa? this J2SThis)))
+ 	  (with-access::J2SRef this (decl)
+ 	     (with-access::J2SDecl decl (escape)
+ 		(unless escape

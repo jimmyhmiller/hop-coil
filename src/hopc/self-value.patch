@@ -1,0 +1,19 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -1043,7 +1043,15 @@
+ 		    (isa? val J2SSvc)
+ 		    (not (decl-ronly? d)))
+ 		`((,var ,(j2s-scheme val mode return ctx))))
+-	       ((decl-usage-has? d '(ref get new set))
++               ;; Inlining a higher-order function can create a
++               ;; call-only binding for its callback. The callback's
++               ;; own lexical name may still escape as a JS value.
++               ((or (decl-usage-has? d '(ref get new set))
++                    (and (context-get ctx :scheme-host)
++                         (with-access::J2SFun val (decl)
++                            (and (isa? decl J2SDecl)
++                                 (not (eq? decl d))
++                                 (decl-usage-has? decl '(ref get new set instanceof eval))))))
+ 		(with-access::J2SFun val (decl)
+ 		   (j2s-bind-generator-prototype val
+ 		      (if (isa? decl J2SDecl)

@@ -1,0 +1,138 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -652,6 +652,47 @@
+ 	 ((debugger) (debugger-statement))
+ 	 (else (expression-statement))))
+    
++   ;; Function statements directly inside a block close over that
++   ;; block's lexical environment. Initialize the bindings on entry,
++   ;; before executing the first statement. A non-strict declaration
++   ;; can also update a var binding at its original statement position.
++   ;; A CaseBlock shares a single hoist list across all its clauses.
++   (define (block-statements rev-stats shared)
++      (if (and (config-get conf :scheme-host)
++               (not (eq? current-mode 'hopscript))
++               (any (lambda (n) (isa? n J2SDeclFun)) rev-stats))
++          (let loop ((rest rev-stats) (body '())
++                     (head (if shared (vector-ref shared 0) '()))
++                     (ids (if shared (vector-ref shared 1) '())))
++             (cond
++                ((null? rest)
++                 (if shared
++                     (begin
++                        (vector-set! shared 0 head)
++                        (vector-set! shared 1 ids)
++                        body)
++                     (append head body)))
++                ((isa? (car rest) J2SDeclFun)
++                 (with-access::J2SDeclFun (car rest) (id val loc)
++                    (let* ((sloppy (eq? current-mode 'normal))
++                           (copy (and sloppy
++                                      (with-access::J2SFun val (generator host-async)
++                                         (not (or generator host-async)))
++                                      (instantiate::J2SDecl
++                                         (loc loc) (id id) (scope 'block-copy))))
++                           (init (instantiate::J2SDeclInit
++                                    (loc loc) (id id) (binder 'let)
++                                    (scope 'block-function) (val val))))
++                       (loop (cdr rest)
++                          (if copy (cons copy body) body)
++                          (if (and sloppy (memq id ids))
++                              head
++                              (cons (instantiate::J2SVarDecls
++                                       (loc loc) (decls (list init))) head))
++                          (cons id ids)))))
++                (else (loop (cdr rest) (cons (car rest) body) head ids))))
++          (reverse! rev-stats)))
++
+    (define (block)
+       (let ((token (push-open-token (consume-token! 'LBRACE))))
+ 	 (let loop ((rev-stats '()))
+@@ -662,9 +703,10 @@
+ 		   (instantiate::J2SBlock
+ 		      (loc (token-loc token))
+ 		      (endloc (token-loc etoken))
+-		      (nodes (reverse! rev-stats)))))
++		      (nodes (resource-nodes (token-loc token) (token-loc etoken)
++                                (block-statements rev-stats #f))))))
+ 	       (else
+-		(loop (cons (statement) rev-stats)))))))
++		(loop (cons (resource-statement #f) rev-stats)))))))
+    
+    (define (decl-list token in-for-init? constrinit constr)
+       (let loop ((vars (var in-for-init? constrinit constr)))
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -79,8 +79,10 @@
+ 			   (loc loc)
+ 			   (id '__%dummy%__)))
+ 		(hds (append-map (lambda (s) (collect* s mode)) headers))
+-		(vars (append-map (lambda (s) (collect* s mode)) nodes))
+ 		(lets (collect-let nodes mode))
++                (vars (filter-block-copies
++                         (append-map (lambda (s) (collect* s mode)) nodes)
++                         lets))
+ 		(env (append decls vars lets hds))
+ 		(genv (list %this %dummy))
+ 		(scope (config-get conf :bind-global '%scope)))
+@@ -872,10 +874,21 @@
+    (with-access::J2SDecl this (loc id scope)
+       (when (eq? mode 'strict)
+ 	 (check-strict-mode-eval id  "Declaration name" loc))
+-      (if (and (eq? mode 'hopscript) (eq? scope 'letblock))
+-	  this
+-	  (instantiate::J2SNop
+-	     (loc loc)))))
++      (cond
++         ((and (eq? mode 'hopscript) (eq? scope 'letblock)) this)
++         ((eq? scope 'block-copy)
++          (let* ((local (find-decl id env))
++                 (outer (find-decl id (remq local env))))
++             (if (and outer (not (j2s-let? outer)) (not (j2s-param? outer))
++                      (not (isa? outer J2SDeclArguments)))
++                 (instantiate::J2SStmtExpr
++                    (loc loc)
++                    (expr (instantiate::J2SAssig
++                             (loc loc)
++                             (lhs (j2sref outer loc '() '()))
++                             (rhs (j2sref local loc '() '())))))
++                 (instantiate::J2SNop (loc loc)))))
++         (else (instantiate::J2SNop (loc loc))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SDeclInit ...                                       */
+@@ -1445,8 +1458,33 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    collect* ::J2SDecl ...                                           */
+ ;*---------------------------------------------------------------------*/
++;; A lexical declaration in an enclosing block prevents the extra
++;; non-strict var binding. The block's own function is initialized
++;; separately at entry. Keep the copy statement distinct from the var.
++(define (filter-block-copies vars decls)
++   (if (null? decls)
++       vars
++       (filter (lambda (v::J2SDecl)
++                  (with-access::J2SDecl v (scope id)
++                     (or (not (eq? scope 'block-copy))
++                         (not (find-decl id decls)))))
++          vars)))
++
++(define-walk-method (collect* this::J2SBlock mode)
++   (with-access::J2SBlock this (nodes)
++      (filter-block-copies (call-default-walker)
++         (filter (lambda (d::J2SDecl)
++                    (with-access::J2SDecl d (scope)
++                       (not (eq? scope 'block-function))))
++            (collect-let nodes mode)))))
++
+ (define-walk-method (collect* this::J2SDecl mode)
+-   (if (and (j2s-var? this) (not (j2s-let-opt? this))) (list this) '()))
++   (with-access::J2SDecl this (scope)
++      (cond
++         ((eq? scope 'block-copy)
++          (list (duplicate::J2SDecl this (key (ast-decl-key)))))
++         ((and (j2s-var? this) (not (j2s-let-opt? this))) (list this))
++         (else '()))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    collect* ::J2SDeclFun ...                                        */

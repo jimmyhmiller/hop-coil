@@ -1,0 +1,25 @@
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -827,7 +827,10 @@
+    (assert-kont k KontStmt this)
+    (with-access::J2SDeclInit this (val)
+       (if (not (j2s-let-opt? this))
+-	  (kcall k this)
++          (begin
++             (when (config-get conf :scheme-host)
++                (set! val (cps-fun! val r conf)))
++             (kcall k this))
+ 	  (cps val
+ 	     (KontExpr (lambda (kval::J2SExpr)
+ 			  ;; must reuse the existing binding
+@@ -883,6 +886,10 @@
+ 			   (with-access::J2SDeclInit d (val)
+ 			      (yield-expr? val kbreaks kcontinues))))
+ 		  decls))
++          ;; Yield-free initializers can still contain nested generators,
++          ;; including the generator used to implement an async method.
++          (when (config-get conf :scheme-host)
++             (for-each (lambda (d) (cps-fun! d r conf)) decls))
+ 	  (J2SLetBlock decls
+ 	     (cps (duplicate::J2SBlock this
+ 		     (nodes nodes))

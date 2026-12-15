@@ -1,0 +1,22 @@
+diff --git a/hopscript/object.scm b/hopscript/object.scm
+index 9e87562..e9ae9a5 100644
+--- a/hopscript/object.scm
++++ b/hopscript/object.scm
+@@ -1201,7 +1201,7 @@
+ ;*---------------------------------------------------------------------*/
+ (define-method (js-tonumber obj::JsObject %this)
+    (let ((v (js-toprimitive obj 'number %this)))
+-      (js-tonumber (js-toprimitive obj 'number %this) %this)))
++      (js-tonumber v %this)))
+    
+ ;*---------------------------------------------------------------------*/
+ ;*    js-tonumeric ::JsObject ...                                      */
+@@ -1210,7 +1210,7 @@
+ ;*---------------------------------------------------------------------*/
+ (define-method (js-tonumeric obj::JsObject %this)
+    (let ((v (js-toprimitive obj 'number %this)))
+-      (js-tonumeric (js-toprimitive obj 'number %this) %this)))
++      (js-tonumeric v %this)))
+    
+ ;*---------------------------------------------------------------------*/
+ ;*    js-tointeger ::JsObject ...                                      */

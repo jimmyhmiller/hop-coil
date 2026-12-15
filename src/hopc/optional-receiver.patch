@@ -1,0 +1,99 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -2923,28 +2923,21 @@
+ 	     (get-optional-chaining obj)))))
+       
+    (define (optional-chaining this::J2SAccess axs)
+-      ;; MS: 19may2024: this code should be rewritten because it
+-      ;; dangerously mutate the AST (see "set! obj xxx") used twice below
+-      (let loop ((chain this))
+-	 (with-access::J2SAccess chain (loc obj)
+-	    (if (eq? chain axs)
+-		(let ((unary obj))
+-		   (with-access::J2SUnary unary (expr)
+-		      (if (isa? expr J2SRef)
+-			  (let ((tmp (j2s-scheme expr mode return ctx)))
+-			     (set! obj expr)
+-			     (epairify loc
+-				`(if (js-null-or-undefined? ,tmp)
+-				     (js-undefined)
+-				     ,(j2s-scheme this mode return ctx))))
+-			  (let ((tmp (gensym '%chain)))
+-			     (set! obj (J2SHopRef tmp))
+-			     (epairify loc
+-				`(let ((,tmp ,(j2s-scheme expr mode return ctx)))
+-				    (if (js-null-or-undefined? ,tmp)
+-					(js-undefined)
+-					,(j2s-scheme this mode return ctx))))))))
+-		(loop obj)))))
++      ;; Code generation may visit a property value more than once.
++      ;; Only the guarded branch should see the unwrapped receiver.
++      (define (replace-base chain ref)
++         (with-access::J2SAccess chain (obj)
++            (duplicate::J2SAccess chain
++               (obj (if (eq? chain axs) ref (replace-base obj ref))))))
++      (with-access::J2SAccess axs (loc obj)
++         (with-access::J2SUnary obj (expr)
++            (let ((tmp (gensym '%chain)))
++               (epairify loc
++                  `(let ((,tmp ,(j2s-scheme expr mode return ctx)))
++                     (if (js-null-or-undefined? ,tmp)
++                         (js-undefined)
++                         ,(j2s-scheme (replace-base this (J2SHopRef tmp))
++                            mode return ctx))))))))
+ 
+    (define (record-access obj field::J2SString idx loc)
+       (epairify loc
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1401,22 +1401,25 @@
+ 	     (get-optional-chaining obj)))))
+    
+    (define (call-optional-chaining this::J2SCall axs)
++      ;; Code generation may visit a property value more than once.
++      ;; Only the guarded branch should see the unwrapped receiver.
++      (define (replace-base chain ref)
++         (with-access::J2SAccess chain (obj)
++            (duplicate::J2SAccess chain
++               (obj (if (eq? chain axs) ref (replace-base obj ref))))))
+       (with-access::J2SCall this (fun)
+-	 (let loop ((chain fun))
+-	    (with-access::J2SAccess chain (loc obj)
+-	       (if (eq? chain axs)
+-		   (let* ((tmp (gensym '%tmp))
+-			  (decl (J2SDecl 'let-opt '(ref call) tmp))
+-			  (unary obj))
+-		      (set! obj (J2SRef decl))
+-		      (epairify loc
+-			 (with-access::J2SUnary unary (expr)
+-			    `(let ((,tmp ,(j2s-scheme expr mode return ctx)))
+-				(if (js-null-or-undefined? ,tmp)
+-				    (js-undefined)
+-				    ,(j2s-scheme this mode return ctx))))))
+-		   (loop obj))))))
+-   
++         (with-access::J2SAccess axs (loc obj)
++            (with-access::J2SUnary obj (expr)
++               (let* ((tmp (gensym '%tmp))
++                      (decl (J2SDecl 'let-opt '(ref call) tmp))
++                      (copy (duplicate::J2SCall this
++                              (fun (replace-base fun (J2SRef decl))))))
++                  (epairify loc
++                     `(let ((,tmp ,(j2s-scheme expr mode return ctx)))
++                        (if (js-null-or-undefined? ,tmp)
++                            (js-undefined)
++                            ,(j2s-scheme copy mode return ctx)))))))))
++
+    (define (call-method this ccache ccspecs fun::J2SAccess args)
+       (with-access::J2SCall this (profid cache)
+ 	 (with-access::J2SAccess fun (loc obj field (acache cache) (acspecs cspecs))
+@@ -1803,8 +1806,7 @@
+ 		      (if (js-null-or-undefined? ,tmp)
+ 			  (js-undefined)
+ 			  ,(let ((decl (J2SDecl 'let-opt '(ref call) tmp)))
+-			      (set! fun (J2SRef decl))
+-			      (j2s-scheme this mode return ctx)))))))))
++			      (j2s-scheme (duplicate::J2SCall this (fun (J2SRef decl))) mode return ctx)))))))))
+ 
+    (define (call-eval-function fun args)
+       ;; http://www.ecma-international.org/ecma-262/5.1/#sec-15.1.2.1.1

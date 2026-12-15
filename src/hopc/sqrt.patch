@@ -1,0 +1,12 @@
+--- a/js2scheme/scheme-math.scm
++++ b/js2scheme/scheme-math.scm
+@@ -119,6 +119,9 @@
+ 		(when (=fx (length args) 2)
+ 		   (j2s-math-inline-min-max loc 'MIN
+ 		      (car args) (cadr args) mode return conf)))
++               ((and (string=? val "sqrt") (context-get conf :scheme-host))
++                (when (=fx (length args) 1)
++                   `(js-host-sqrt ,(j2s-scheme (car args) mode return conf))))
+ 	       ((string=? val "sqrt")
+ 		(when (=fx (length args) 1)
+ 		   (j2s-math-inline-sqrt (car args) mode return conf)))

@@ -1,0 +1,14 @@
+diff --git a/js2scheme/scheme-ops.scm b/js2scheme/scheme-ops.scm
+index 1bf047f..f3a3e32 100644
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -3502,7 +3498,8 @@
+ 	      (binop-number-number op type
+ 		 left (tonumeric right tr ctx) flip)
+ 	      (binop-any-any op type
+-		 left (tonumeric right tr ctx) flip))))))
++                 ;; Addition may concatenate strings. Defer coercion to js+.
++                 left (if (eq? op '+) (box right tr ctx) (tonumeric right tr ctx)) flip))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    binop-bigint-xxx ...                                             */

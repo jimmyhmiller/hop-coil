@@ -1,0 +1,104 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -1033,11 +1033,13 @@
+ (define-walk-method (node-type this::J2SPostfix env::pair-nil ctx::pair)
+ 
+    (define (numty ty)
+-      ;; postctx expressions only evaluate as numbers
++      ;; An unknown operand, including an object with a primitive
++      ;; conversion, can produce either Number or BigInt on update.
+       (cond
+-	 ((eq? ty 'unknown) 'unknown)
+-	 ((type-number? ty) ty)
+-	 (else 'number)))
++         ((eq? ty 'unknown) 'unknown)
++         ((or (eq? ty 'bigint) (type-number? ty)) ty)
++         ((memq ty '(bool string null undefined)) 'number)
++         (else 'any)))
+    
+    (with-access::J2SPostfix this (lhs rhs op type loc)
+       (multiple-value-bind (tyr envr bkr)
+@@ -1077,11 +1079,13 @@
+ (define-walk-method (node-type this::J2SPrefix env::pair-nil ctx::pair)
+ 
+    (define (numty ty)
+-      ;; prectx expressions only evaluate as numbers
++      ;; An unknown operand, including an object with a primitive
++      ;; conversion, can produce either Number or BigInt on update.
+       (cond
+-	 ((eq? ty 'unknown) 'unknown)
+-	 ((type-number? ty) ty)
+-	 (else 'number)))
++         ((eq? ty 'unknown) 'unknown)
++         ((or (eq? ty 'bigint) (type-number? ty)) ty)
++         ((memq ty '(bool string null undefined)) 'number)
++         (else 'any)))
+    
+    (with-access::J2SPrefix this (lhs rhs op)
+       (multiple-value-bind (tyr envr bkr)
+@@ -1633,25 +1637,15 @@
+ 			    'unknown)
+ 			   (else
+ 			    'unknown)))
+-		       ((++)
+-			(cond
+-			   ((and (eq? typl 'real) (eq? typr 'real))
+-			    'real)
+-			   ((and (eq? typl 'bigint) (eq? typr 'bigint))
+-			    'bigint)
+-			   ((and (type-integer? typl) (type-integer? typr))
+-			    'integer)
+-			   ((and (typnum? typl) (typnum? typr))
+-			    'number)
+-			   ((or (eq? typl 'string) (eq? typr 'string))
+-			    'number)
+-			   ((or (eq? typl 'any) (eq? typr 'any))
+-			    'number)
+-			   ((or (eq? typl 'unknown) (eq? typr 'unknown))
+-			    'unknown)
+-			   (else
+-			    'unknown)))
+-		       ((- -- * **)
++		              ((++ --)
++                        (cond
++                           ((eq? typl 'bigint) 'bigint)
++                           ((type-integer? typl) 'integer)
++                           ((eq? typl 'real) 'real)
++                           ((or (type-number? typl) (memq typl '(string bool null undefined))) 'number)
++                           ((eq? typl 'unknown) 'unknown)
++                           (else 'any)))
++                       ((- * **)
+ 			(cond
+ 			   ((or (eq? typl 'real) (eq? typr 'real))
+ 			    'real)
+@@ -2295,9 +2289,9 @@
+    (define (eq-typeof? type typ)
+       (or (eq? type typ)
+ 	  (and (memq type '(date array)) (eq? typ 'object))
+-	  (and (eq? typ 'number) (memq type '(integer index real bigint)))
++	  (and (eq? typ 'number) (memq type '(integer index real)))
+ 	  (and (eq? typ 'function) (memq type '(function arrow)))
+-	  (and (eq? type 'bool))))
++	  (and (eq? type 'bool) (eq? typ 'boolean))))
+    
+    (with-access::J2SBinary this (loc op)
+       (case op
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -199,10 +199,12 @@
+    (define (typeof->scheme expr)
+       (let ((ty (j2s-type expr)))
+ 	 (cond
+-	    ((memq ty '(int30 int32 uint32 fixnum integer real number))
+-	     `(& "number"))
+-	    ((memq ty '(string buffer))
+-	     `(& "string"))
++	    ;; Evaluating the operand of typeof can itself have effects.
++            ((and (not (context-get ctx :scheme-host))
++                  (memq ty '(int30 int32 uint32 fixnum integer real number)))
++             `(& "number"))
++            ((and (not (context-get ctx :scheme-host)) (memq ty '(string buffer)))
++             `(& "string"))
+ 	    ((isa? expr J2SUnresolvedRef)
+ 	     ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.4.3
+ 	     (with-access::J2SUnresolvedRef expr (id loc cache)

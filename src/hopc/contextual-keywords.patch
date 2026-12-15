@@ -1,0 +1,406 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -69,14 +69,31 @@
+    (define tilde-level (config-get conf :tilde-level 0))
+    (define lang (config-get conf :language "hopscript"))
+    (define debug-function (>= (config-get conf :debug 0) 2))
+-   (define current-mode 'normal)
++   (define host-module? (and (config-get conf :scheme-host)
++                             (config-get conf :scheme-module)))
++   (define current-mode (if host-module? 'strict 'normal))
+    (define source-map #f)
+    (define fun-src (config-get conf :fun-src #t))
+    (define interfaces '())
+    (define types '())
+    (define typescript (or (string=? lang "typescript") (config-get conf :typescript)))
+ 
+-   (define es-module #f)
++   (define es-module host-module?)
++   ;; Yield and Await are grammar parameters. Keep the queue raw so
++   ;; looking ahead at the end of an arrow body cannot change the
++   ;; interpretation of the following token in the enclosing context.
++   (define yield-enabled? #f)
++   (define await-enabled? host-module?)
++
++   (define (function-context gen async? thunk)
++      (let ((outer-yield yield-enabled?) (outer-await await-enabled?))
++         (set! yield-enabled? gen)
++         (set! await-enabled? async?)
++         (unwind-protect
++            (thunk)
++            (begin
++               (set! yield-enabled? outer-yield)
++               (set! await-enabled? outer-await)))))
+    
+    (define (with-tilde proc)
+       (set! tilde-level (+fx tilde-level 1))
+@@ -171,6 +188,16 @@
+    (define *open-tokens* (queue-init))
+    
+    (define (peek-token)
++      (let ((tok (raw-token)))
++         (if (and (config-get conf :scheme-host)
++                  (case (token-type tok)
++                     ((yield) (not yield-enabled?))
++                     ((await) (not await-enabled?))
++                     (else #f)))
++             (make-token 'ID (token-type tok) (token-loc tok))
++             tok)))
++
++   (define (raw-token)
+       (if (queue-empty? *peeked-tokens*)
+ 	  (let ((tok (read/rp (j2s-lexer) input-port lang conf)))
+ 	     (set! *peeked-tokens* (queue-init tok))
+@@ -178,7 +205,7 @@
+ 		 (begin
+ 		    (set! *previous-token-type* 'NEWLINE)
+ 		    (set! *peeked-tokens* (queue-pop *peeked-tokens*))
+-		    (peek-token))
++		    (raw-token))
+ 		 (queue-peek *peeked-tokens*)))
+ 	  (queue-peek *peeked-tokens*)))
+    
+@@ -425,6 +452,12 @@
+ 	 ((ERROR) (parse-token-error "Error" (consume-any!)))
+ 	 (else (statement))))
+    
++   (define (single-statement)
++      (when (and (config-get conf :scheme-host) (eq? (peek-token-type) 'let))
++         (let ((tok (consume-any!)))
++            (token-push-back! (make-token 'ID 'let (token-loc tok)))))
++      (statement))
++
+    (define (statement)
+       (case (peek-token-type)
+ 	 ((LBRACE) (block))
+@@ -909,11 +942,11 @@
+ 	 (push-open-token (consume-token! 'LPAREN))
+ 	 (let ((test (expression #f #f)))
+ 	    (pop-open-token (consume-token! 'RPAREN))
+-	    (let ((then (statement)))
++	    (let ((then (single-statement)))
+ 	       (case (peek-token-type)
+ 		  ((else)
+ 		   (let* ((tok (consume-any!))
+-			  (otherwise (statement)))
++			  (otherwise (single-statement)))
+ 		      (instantiate::J2SIf
+ 			 (loc (token-loc tif))
+ 			 (test test)
+@@ -971,7 +1004,7 @@
+ 			((RPAREN) #f)
+ 			(else (expression #f #f)))))
+ 	    (pop-open-token (consume-token! 'RPAREN))
+-	    (let* ((body (statement)))
++	    (let* ((body (single-statement)))
+ 	       (instantiate::J2SFor
+ 		  (loc loc)
+ 		  (init (or init (instantiate::J2SNop (loc loc))))
+@@ -991,9 +1024,16 @@
+ 		    (else
+ 		     (parse-error "Token 'in' or 'of' expectede" tok))))
+ 	     (error-token (peek-token))
+-	     (obj (expression #f #f))
++             (lhs (let unwrap ((x lhs))
++                     (if (and (config-get conf :scheme-host) (isa? x J2SParen))
++                         (with-access::J2SParen x (expr) (unwrap expr))
++                         x)))
++             (src (expression #f #f))
++             (obj (if (and (config-get conf :scheme-host) (isa? lhs J2SVarDecls))
++                      (iteration-source loc lhs src)
++                      src))
+ 	     (ignore-RPAREN (consume! 'RPAREN))
+-	     (body (statement)))
++	     (body (single-statement)))
+ 	 (cond
+ 	    ((isa? lhs J2SVarDecls)
+ 	     (with-access::J2SVarDecls lhs (decls)
+@@ -1059,7 +1099,7 @@
+ 	 (push-open-token (consume-token! 'LPAREN))
+ 	 (let ((test (expression #f #f)))
+ 	    (pop-open-token (consume-token! 'RPAREN))
+-	    (let ((body (statement)))
++	    (let ((body (single-statement)))
+ 	       (instantiate::J2SWhile
+ 		  (loc (token-loc token))
+ 		  (test test)
+@@ -1067,7 +1107,7 @@
+    
+    (define (do-while)
+       (let* ((loc (token-loc (consume-token! 'do)))
+-	     (body (statement)))
++	     (body (single-statement)))
+ 	 (consume! 'while)
+ 	 (push-open-token (consume-token! 'LPAREN))
+ 	 (let ((test (expression #f #f)))
+@@ -1425,7 +1465,7 @@
+ 			    rec val)))))))))
+ 
+    (define (async-declaration tok)
+-      (let ((fun (function-declaration)))
++      (let ((fun (function #t (consume-any!) #f #t)))
+ 	 (if (isa? fun J2SDeclFun)
+ 	     (with-access::J2SDeclFun fun (val)
+ 		(set! val (async->generator val))
+@@ -1438,8 +1478,8 @@
+    (define (record-declaration)
+       (record))
+    
+-   (define (function-expression)
+-      (function #f (consume-token! 'function)))
++   (define (function-expression async?)
++      (function #f (consume-token! 'function) #f async?))
+    
+    (define (service-declaration)
+       (let ((token (consume-any!))
+@@ -1498,7 +1538,7 @@
+ 		   fun))))))
+       
+    (define (async-expression tok)
+-      (let ((fun (primary #f #f)))
++      (let ((fun (primary #f #f #t)))
+ 	 (if (isa? fun J2SFun)
+ 	     (async->generator fun)
+ 	     (parse-token-error "Illegal async function expression" tok))))
+@@ -1559,7 +1599,10 @@
+ 		  (parse-node-error "Unexpected token in arrow parameter list" p))))
+ 	 args (iota (length args))))
+ 
+-   (define (arrow-body params::pair-nil args::pair-nil)
++   (define (arrow-body params::pair-nil args::pair-nil #!optional async?)
++      (function-context #f async? (lambda () (parse-arrow-body params args))))
++
++   (define (parse-arrow-body params args)
+       (arrow-body-params-defval-block params args
+ 	 (if (eq? (peek-token-type) 'LBRACE)
+ 	     ;; a statement
+@@ -1691,17 +1734,21 @@
+    (define (loc->funname pref loc)
+       (string->symbol (format "~a@~a:~a" pref (loc-filename loc) (loc-offset loc))))
+    
+-   (define (function declaration? token #!optional methodof)
++   (define (function declaration? token #!optional methodof async? star)
+       (let ((loc (token-loc token)))
+-	 (let* ((gen (when (eq? (peek-token-type) '*)
+-			(consume-any!) '*))
+-		(id (when (or declaration?
+-			      (memq (peek-token-type) '(ID)))
+-		       (consume-any!))))
++	 (let* ((gen (if star '* (when (eq? (peek-token-type) '*)
++			(consume-any!) '*)))
++                ;; A function expression's BindingIdentifier uses its
++                ;; own grammar flags, not the enclosing generator's.
++                (id (if declaration?
++                        (consume-any!)
++                        (function-context gen async?
++                           (lambda ()
++                              (when (eq? (peek-token-type) 'ID) (consume-any!)))))))
+ 	    (multiple-value-bind (params args)
+-	       (function-params #f)
++	       (function-params #f gen async?)
+ 	       (let* ((ty (opt-type))
+-		      (body (fun-body params args current-mode))
++		      (body (function-context gen async? (lambda () (fun-body params args current-mode))))
+ 		      (mode (or (javascript-mode body) current-mode)))
+ 		  (cond
+ 		     (declaration?
+@@ -2292,15 +2339,26 @@
+ 		 (consume-any!))))))
+ 
+    (define (consume-rest-param!)
+-      (let* ((token (consume-token! 'ID))
+-	     (loc (token-loc token)))
+-	 (instantiate::J2SDeclRest
+-	    (binder 'param)
+-	    (loc loc)
+-	    (usage (usage '(rest)))
+-	    (id (token-value token)))))
+-      
+-   (define (function-params maybe-expr?)
++      (let* ((loc (token-loc (peek-token)))
++             (pat (and (config-get conf :scheme-host)
++                       (case (peek-token-type)
++                          ((LBRACE) (object-literal #t))
++                          ((LBRACKET) (array-literal #t #f 'array))
++                          (else #f))))
++             (id (if pat (gensym '%rest) (token-value (consume-token! 'ID)))))
++         ;; The pattern is used only while constructing the parameter
++         ;; initialization block, before the analysis passes use %info.
++         (instantiate::J2SDeclRest
++            (binder 'param)
++            (loc loc)
++            (%info pat)
++            (usage (usage '(rest)))
++            (id id))))
++
++   (define (function-params maybe-expr? #!optional gen async?)
++      (function-context gen async? (lambda () (parse-params maybe-expr?))))
++
++   (define (parse-params maybe-expr?)
+       (push-open-token (consume-token! 'LPAREN))
+       (case (peek-token-type)
+ 	 ((RPAREN)
+@@ -2669,8 +2727,8 @@
+ 		       (prop prop))))
+ 		(else
+ 		 (multiple-value-bind (params args)
+-		    (function-params #f)
+-		    (let* ((body (fun-body params args 'strict))
++		    (function-params #f gen async?)
++		    (let* ((body (function-context gen async? (lambda () (fun-body params args 'strict))))
+ 			   (fun (instantiate::J2SFun
+ 				   (loc loc)
+ 				   (new-target (new-target name-or-get))
+@@ -2694,8 +2752,8 @@
+ 			  (prop prop)))))))
+ 	    ((eq? (peek-token-type) 'LPAREN)
+ 	     (multiple-value-bind (params args)
+-		(function-params #f)
+-		(let* ((body (fun-body params args 'strict))
++		(function-params #f gen async?)
++		(let* ((body (function-context gen async? (lambda () (fun-body params args 'strict))))
+ 		       (fun (instantiate::J2SFun
+ 			       (loc loc)
+ 			       (new-target (new-target (new-target name-or-get)))
+@@ -2723,8 +2781,8 @@
+ 	    (else
+ 	     (let ((name (property-name #f #t)))
+ 		(multiple-value-bind (params args)
+-		   (function-params #f)
+-		   (let* ((body (fun-body params args 'strict))
++		   (function-params #f gen async?)
++		   (let* ((body (function-context gen async? (lambda () (fun-body params args 'strict))))
+ 			  (fun (instantiate::J2SFun
+ 				  (loc loc)
+ 				  (src fun-src)
+@@ -3402,10 +3460,10 @@
+ 	 (else
+ 	  val)))
+ 
+-   (define (id-sans-async token)
++   (define (id-sans-async token #!optional async?)
+       (cond
+ 	 ((eq? (peek-token-type) '=>)
+-	  (arrow-function 'unknown (list token) (token-loc token)))
++	  (arrow-function 'unknown (list token) (token-loc token) async?))
+ 	 ((eq? (token-value token) 'import)
+ 	  (case (peek-token-type)
+ 	     ((LPAREN)
+@@ -3436,12 +3494,11 @@
+ 	 ((=>)
+ 	  (async-expression token))
+ 	 ((ID type)
+-	  (let ((id (consume-any!)))
+-	     (if (eq? (peek-token-type) '=>)
+-		 (begin
+-		    (token-push-back! id)
+-		    (async-expression token))
+-		 (id-sans-async token))))
++	  (let* ((id (consume-any!))
++                 (arrow? (eq? (peek-token-type) '=>)))
++             ;; 'of' after an identifier named async belongs to the loop.
++             (token-push-back! id)
++             (if arrow? (async-expression token) (id-sans-async token))))
+ 	 ((LPAREN)
+ 	  (let ((loc (token-loc token))
+ 		(lpar (consume-any!)))
+@@ -3463,7 +3520,7 @@
+ 			      (args '())))))
+ 		 (begin
+ 		    (token-push-back! lpar)
+-		    (let ((p (primary #f #f)))
++		    (let ((p (primary #f #f #t)))
+ 		       (cond
+ 			  ((isa? p J2SArrow)
+ 			   (async->generator p))
+@@ -3492,12 +3549,12 @@
+ 	 (else
+ 	  (id-sans-async token))))
+    
+-   (define (primary destructuring? spread?)
++   (define (primary destructuring? spread? #!optional async?)
+       (case (peek-token-type)
+ 	 ((PRAGMA)
+ 	  (jspragma))
+ 	 ((function)
+-	  (function-expression))
++	  (function-expression async?))
+ 	 ((class)
+ 	  (class-expression))
+ 	 ((this)
+@@ -3512,7 +3569,7 @@
+ 	     (instantiate::J2SUnresolvedRef
+ 		(loc loc)
+ 		(id 'super))))
+-	 ((ID RESERVED type)
++	 ((ID RESERVED type let)
+ 	  (let ((token (consume-any!)))
+ 	     (cond
+ 		((and plugins (assq (token-value token) plugins))
+@@ -3526,7 +3583,7 @@
+ 		((eq? (token-value token) 'async)
+ 		 (primary-async token))
+ 		(else
+-		 (id-sans-async token)))))
++		 (id-sans-async token async?)))))
+ 	 ((SHARPID)
+ 	  (let ((token (consume-any!)))
+ 	     (if (eq? (peek-token-type) 'in)
+@@ -3547,7 +3604,7 @@
+ 		    (pop-open-token tok)
+ 		    (if (eq? (peek-token-type) '=>)
+ 			;; zero-argument arrow function
+-			(arrow-function 'unknown '() (token-loc token))
++			(arrow-function 'unknown '() (token-loc token) async?)
+ 			(parse-token-error "Unexpected token" tok)))
+ 		 (let ((expr (expression #f #t)))
+ 		    (if (eq? (peek-token-type) ':)
+@@ -3565,16 +3622,16 @@
+ 			      (if (eq? (peek-token-type) '=>)
+ 				  (cond
+ 				     ((isa? expr J2SAssig)
+-				      (arrow-function rt (list expr) (token-loc token)))
++				      (arrow-function rt (list expr) (token-loc token) async?))
+ 				     ((isa? expr J2SUnresolvedRef)
+-				      (arrow-function rt (list expr) (token-loc token)))
++				      (arrow-function rt (list expr) (token-loc token) async?))
+ 				     ((isa? expr J2SSequence)
+ 				      (with-access::J2SSequence expr (exprs)
+-					 (arrow-function rt exprs (token-loc token))))
++					 (arrow-function rt exprs (token-loc token) async?)))
+ 				     ((or (isa? expr J2SObjInit) (isa? expr J2SArray) (isa? expr J2SBindExit))
+-				      (arrow-function rt (list expr) (token-loc token)))
++				      (arrow-function rt (list expr) (token-loc token) async?))
+ 				     ((isa? expr J2SDecl)
+-				      (arrow-function rt (list expr) (token-loc token)))
++				      (arrow-function rt (list expr) (token-loc token) async?))
+ 				     (else
+ 				      (parse-node-error "bad arrow parameter" expr)))
+ 				  (instantiate::J2SParen
+@@ -3895,7 +3952,7 @@
+ 	 (multiple-value-bind (params args)
+ 	    (function-params #f)
+ 	    (let* ((ty (opt-type))
+-		   (body (fun-body params args current-mode))
++		   (body (function-context #f #f (lambda () (fun-body params args current-mode))))
+ 		   (mode (or (javascript-mode body) current-mode))
+ 		   (loc (token-loc tokname))
+ 		   (fun (instantiate::J2SFun
+@@ -3936,7 +3993,7 @@
+ 	 (multiple-value-bind (params args)
+ 	    (function-params #f)
+ 	    (let* ((ty (opt-type))
+-		   (body (fun-body params args current-mode))
++		   (body (function-context #f #f (lambda () (fun-body params args current-mode))))
+ 		   (mode (or (javascript-mode body) current-mode))
+ 		   (fun (instantiate::J2SFun
+ 			   (name (loc->funname "dyn" loc))
+@@ -4051,7 +4108,7 @@
+ 			     (loc (token-loc token))
+ 			     (val (case (peek-token-type)
+ 				     ((LPAREN)
+-				      (let ((fun (function #f token '__proto__)))
++				      (let ((fun (function #f token '__proto__ #t)))
+ 					 (if (isa? fun J2SFun)
+ 					     (async->generator fun)
+ 					     (parse-token-error

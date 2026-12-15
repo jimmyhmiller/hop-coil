@@ -1,0 +1,222 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -436,7 +436,10 @@
+ 			 (obj id)
+ 			 (fname (cadr loc))
+ 			 (location (caddr loc)))))
+-		  ((j2s-reserved-id? id)
++		  ((and (j2s-reserved-id? id)
++                        ;; A contextual await token can only reach here
++                        ;; as an ID when the parameter grammar permits it.
++                        (not (and (config-get conf :scheme-host) (eq? id 'await))))
+ 		   (raise
+ 		      (instantiate::&io-parse-error
+ 			 (proc "hopc (symbol)")
+@@ -464,6 +467,64 @@
+    (define (not-in? d::J2SDecl params::pair-nil)
+       (with-access::J2SDecl d (id)
+ 	 (not (find-decl id params))))
++
++   ;; FunctionDeclarationInstantiation creates the body environment
++   ;; *after* evaluating a parameter list with expressions. In particular,
++   ;; closures created in a default must never see body var declarations.
++   (define (resolve-parameter-body! body bindings params implicit thisp env0 decls fmode nwenv)
++      (with-access::J2SBlock body (nodes loc endloc)
++         (let* ((locals (append bindings params))
++                (penv (append (if (isa? thisp J2SDecl) (list thisp) '())
++                         locals implicit env0))
++                (benv (append decls penv))
++                (pwenv (append locals implicit wenv))
++                (param-frame (eval-frame
++                               (if (pair? implicit) (remq (car implicit) env0) env0)
++                               '()))
++                (pconf (cons* :scheme-eval-frame param-frame conf))
++                (frame (eval-frame penv decls))
++                (conf (cons* :scheme-eval-frame frame conf)))
++            (define (resolve-body block)
++               (define (copy-parameter d)
++                  (with-access::J2SDecl d (id loc)
++                     (let ((param (find-decl id (append bindings implicit))))
++                        (when (and param (not (isa? d J2SDeclFun)))
++                           (J2SStmtExpr
++                              (J2SAssig (J2SRef d)
++                                 (resolve! (J2SUnresolvedRef id) penv fmode
++                                    withs pwenv genv ctx pconf)))))))
++               ;; Hoisted functions close over the lexical declarations
++               ;; of the body, unlike defaults evaluated in the parameter
++               ;; environment. Keep those functions inside the let block.
++               (let* ((lexicals (if (isa? block J2SBlock)
++                                    (with-access::J2SBlock block (nodes)
++                                       (collect-let nodes fmode))
++                                    '()))
++                      (env (append lexicals benv))
++                      (hoisted (bind-decls! decls env fmode 'inner
++                                  withs wenv genv conf))
++                      (inits (filter-map (lambda (d)
++                                            (when (isa? d J2SDecl)
++                                               (copy-parameter d)))
++                                hoisted))
++                      (stmt (resolve! block benv fmode withs nwenv genv ctx conf)))
++                  (cond
++                     ((null? hoisted) stmt)
++                     ((and (pair? lexicals) (isa? stmt J2SLetBlock))
++                      (with-access::J2SLetBlock stmt (nodes)
++                         (set! nodes (list (J2SBlock* (append hoisted inits nodes)))))
++                      stmt)
++                     (else (J2SBlock* (append hoisted inits (list stmt)))))))
++            (wrap-eval-frame param-frame
++               (instantiate::J2SLetBlock
++                  (loc loc)
++                  (endloc endloc)
++                  (decls bindings)
++                  (nodes (let loop ((ns nodes))
++                            (if (null? (cdr ns))
++                                (list (wrap-eval-frame frame (resolve-body (car ns))))
++                                (let ((step (resolve! (car ns) penv fmode withs pwenv genv ctx pconf)))
++                                   (cons step (loop (cdr ns))))))))))))
+ 
+    (define (resolve-fun! this)
+       (with-access::J2SFun this (body params thisp loc (fmode mode) decl name
+@@ -486,27 +547,80 @@
+ 				     (or (isa? d J2SDeclFun)
+ 					 (not-in? d params)))
+ 			     (collect* body fmode)))
++                   ;; Non-simple parameter lists always have an unmapped
++                   ;; arguments object, even for non-strict functions.
++                   (amode (if (and (config-get conf :scheme-host)
++                                   (any (lambda (p)
++                                           (or (isa? p J2SDeclRest)
++                                               (isa? p J2SDeclInit)
++                                               (isa? p J2SDeclDestructure))) params))
++                              'strict
++                              fmode))
+ 		   (arguments (instantiate::J2SDeclArguments
+ 				 (id 'arguments)
+ 				 (argid (gensym 'arguments))
+-				 (vtype (if (eq? fmode 'normal) 'any 'arguments))
+-				 (mode mode)
++				 (vtype (if (eq? amode 'normal) 'any 'arguments))
++				 (mode amode)
+ 				 (loc loc)
+ 				 (fun this)))
++                   ;; The synthetic generator inside an async function
++                   ;; shares its wrapper's parameter environment. Only
++                   ;; an actual arrow omits the implicit arguments name.
++                   (implicit (cond
++                                ((isa? this J2SArrow) '())
++                                ((with-access::J2SFun this (lexical-arguments) lexical-arguments)
++                                 (config-get conf :scheme-async-arguments '()))
++                                (else (list arguments))))
+ 		   (envl (append decls params))
+ 		   (env1 (append envl env0))
+ 		   (ldecls (with-access::J2SBlock body (nodes)
+ 			      (collect-let nodes fmode)))
++                   (parameter-scope
++                    (or (and (pair? ldecls)
++                             (with-access::J2SDecl (car ldecls) (scope)
++                                (eq? scope 'parameter-binding)))
++                        ;; The fast path for literal defaults also nests
++                        ;; the body after the initializer statements. Its
++                        ;; hoisted functions capture that inner block.
++                        (and (config-get conf :scheme-host)
++                             (pair? decls)
++                             (with-access::J2SBlock body (nodes)
++                                (and (pair? nodes)
++                                     (isa? (car nodes) J2SIfArgDefVal))))))
+ 		   (nenv (if (find-decl 'arguments envl)
+ 			     (append ldecls env1)
+-			     (cons arguments (append ldecls env1))))
++			     (append ldecls implicit env1)))
+ 		   (bdenv (if (isa? thisp J2SDecl) (cons thisp nenv) nenv))
+-		   (nwenv (cons arguments (append decls params wenv))))
++		   (nwenv (append implicit decls params wenv))
++                   (frame (eval-frame env0 (append implicit decls params)))
++                   (goal (with-access::J2SFun this (new-target lexical-arguments ismethodof)
++                            (cond
++                               ((or (isa? this J2SArrow) lexical-arguments)
++                                (config-get conf :scheme-eval-goal 0))
++                               ((eq? this (config-get conf :scheme-field-function)) 4)
++                               ((and (eq? this (config-get conf :scheme-method-function))
++                                     (isa? ctx J2SClass)
++                                     (with-access::J2SClass ctx (super)
++                                        (not (isa? super J2SUndefined)))) 3)
++                               ((or (eq? this (config-get conf :scheme-method-function))
++                                    (eq? new-target 'not-a-ctor)
++                                    (eq? ismethodof '__proto__)) 2)
++                               (else 1))))
++                   (conf (cons* :scheme-eval-frame frame
++                            :scheme-eval-goal goal
++                            :scheme-async-arguments
++                            (if (with-access::J2SFun this (host-async) host-async)
++                                implicit '())
++                            conf)))
+ 	       (for-each (lambda (decl::J2SDecl)
+ 			    (with-access::J2SDecl decl (scope)
+ 			       (set! scope 'fun)))
+ 		  ldecls)
+-	       (if (pair? decls)
++               (cond
++                  (parameter-scope
++                   (set! body (resolve-parameter-body! body ldecls params
++                                 implicit thisp env0 decls fmode nwenv)))
++                  ((pair? decls)
+ 		   (set! body
+ 		      (with-access::J2SBlock body (endloc)
+ 			 (instantiate::J2SBlock
+@@ -517,12 +631,13 @@
+ 					 withs wenv genv conf)
+ 				      (list (walk! body bdenv fmode
+ 					       withs nwenv genv
+-					       ctx conf)))))))
+-		   (set! body (resolve! body bdenv fmode withs nwenv genv ctx conf)))
++					       ctx conf))))))))
++		   (else (set! body (resolve! body bdenv fmode withs nwenv genv ctx conf))))
++               (set! body (wrap-eval-frame frame body))
+ 	       (with-access::J2SDeclArguments arguments (usecnt)
+ 		  (when (>fx usecnt 0)
+ 		     (with-access::J2SFun this (vararg argumentsp params loc)
+-			(if vararg
++                        (if (and vararg (not (config-get conf :scheme-host)))
+ 			    (with-access::J2SDecl (car (last-pair params)) (id loc)
+ 			       (raise
+ 				  (instantiate::&io-parse-error
+@@ -1088,8 +1203,11 @@
+ 	 (let ((rhs (resolve! val env mode withs wenv genv ctx conf)))
+ 	    (when (isa? rhs J2SFun)
+ 	       (with-access::J2SFun rhs (name)
+-		  (when (eq? name '||)
+-		     (set! name id))))
++		  (when (or (eq? name '||)
++                            (and (config-get conf :scheme-host)
++                                 (symbol? name)
++                                 (string-prefix? "fun@" (symbol->string name))))
++                     (set! name id))))
+ 	    (cond
+ 	       ((and (eq? scope 'letblock) (eq? mode 'hopscript))
+ 		(set! val rhs)
+@@ -1243,7 +1361,15 @@
+ ;*    resolve! ::J2SClassElement ...                                   */
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (resolve! this::J2SClassElement env mode withs wenv genv ctx conf)
+-   (with-access::J2SClassElement this (prop static clazz)
++   (with-access::J2SClassElement this (prop static clazz initializer)
++      ;; The context belongs to this element's function and the arrows
++      ;; sharing its this binding. A nested ordinary function starts over.
++      (let ((conf (if (and (config-get conf :scheme-host) (isa? prop J2SDataPropertyInit))
++                      (with-access::J2SDataPropertyInit prop (val)
++                         (cons* (if (eq? initializer 'none)
++                                    :scheme-method-function :scheme-field-function)
++                            val conf))
++                      conf)))
+       (cond
+ 	 (static
+ 	  (set! prop (resolve! prop env mode withs withs genv 'static conf)))
+@@ -1256,7 +1382,7 @@
+ 				    (string=? val "constructor")))
+ 			    clazz
+ 			    'class)))
+-		(set! prop (resolve! prop env mode withs withs genv ctx conf)))))))
++		(set! prop (resolve! prop env mode withs withs genv ctx conf))))))))
+    this)
+ 
+ ;*---------------------------------------------------------------------*/

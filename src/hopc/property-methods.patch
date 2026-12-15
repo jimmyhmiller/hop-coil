@@ -1,0 +1,106 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3360,10 +3360,53 @@
+ 	  `(js-large-literal->jsobject ',(j2s-objinit-large this) %this)
+ 	  (literal->jsobj inits)))
+    
++   (define (anonymous-class prop)
++      (and (context-get ctx :scheme-host)
++           (isa? prop J2SDataPropertyInit)
++           (not (isa? prop J2SProtoPropertyInit))
++           (with-access::J2SDataPropertyInit prop (val)
++              (let loop ((v (uncast val)))
++                 (cond
++                    ((isa? v J2SParen)
++                     (with-access::J2SParen v (expr) (loop (uncast expr))))
++                    ((isa? v J2SClass)
++                     (with-access::J2SClass v (name) (and (not name) v)))
++                    (else #f))))))
++
++   ;; NamedEvaluation applies to an anonymous function expression
++   ;; (including a parenthesized arrow), never a reference to one.
++   (define (anonymous-function? prop)
++      (and (context-get ctx :scheme-host)
++           (isa? prop J2SDataPropertyInit)
++           (not (isa? prop J2SProtoPropertyInit))
++           (with-access::J2SDataPropertyInit prop (val)
++              (let loop ((v (uncast val)))
++                 (cond
++                    ((isa? v J2SParen)
++                     (with-access::J2SParen v (expr) (loop (uncast expr))))
++                    ((isa? v J2SArrow) #t)
++                    ((isa? v J2SFun)
++                     (with-access::J2SFun v (name)
++                        (and (symbol? name)
++                             (string-prefix? "fun@" (symbol->string name)))))
++                    (else #f))))))
++
++   (define (literal-method? prop)
++      (and (context-get ctx :scheme-host)
++           (isa? prop J2SDataPropertyInit)
++           (with-access::J2SDataPropertyInit prop (val)
++              (let ((fun (uncast val)))
++                 (and (isa? fun J2SFun)
++                      (with-access::J2SFun fun (ismethodof)
++                         (eq? ismethodof '__proto__)))))))
++
+    (define (cmap->jsobj inits cmap)
+       (let ((vals (map (lambda (i)
+-			  (with-access::J2SDataPropertyInit i (val)
+-			     (j2s-scheme-box val mode return ctx)))
++                          (with-access::J2SDataPropertyInit i (name val)
++                             (let ((value (j2s-scheme-box val mode return ctx)))
++                                (if (literal-method? i)
++                                    `(js-host-method-value ,(literal-propname name) ,value)
++                                    value))))
+ 		     inits)))
+ 	 (cond
+ 	    ((any (lambda (i)
+@@ -3430,6 +3473,29 @@
+ 					   `(js-object-literal-spread-assign! ,tmp
+ 					       ,(j2s-scheme expr mode return ctx)
+ 					       %this))))
++                                    ((anonymous-class i)
++                                     =>
++                                     (lambda (clazz)
++                                        (let ((key (gensym '%class-key)))
++                                           (with-access::J2SClass clazz (inferred-name)
++                                              (set! inferred-name key))
++                                           `(let ((,key ,(j2s-propname name)))
++                                               (js-bind! %this ,tmp ,key
++                                                  :value ,(j2s-scheme val mode return ctx)
++                                                  :writable #t :enumerable #t :configurable #t)))))
++                                    ((or (literal-method? i) (anonymous-function? i))
++                                     (let ((key (gensym 'method-key)))
++                                        `(let ((,key ,(j2s-propname name)))
++                                            (js-bind! %this ,tmp ,key
++                                               :value ,(if (literal-method? i)
++                                                           `(js-host-method-value ,key
++                                                               ,(j2s-scheme val mode return
++                                                                  (new-compiler-context ctx :home-object tmp)))
++                                                           `(js-host-infer-name ,key
++                                                               ,(j2s-scheme val mode return ctx)))
++                                               :writable #t
++                                               :enumerable #t
++                                               :configurable #t))))
+ 				    (else
+ 				     (epairify loc
+ 					`(js-bind! %this ,tmp
+@@ -3455,8 +3521,16 @@
+    (with-access::J2SObjInit this (loc inits cmap)
+       (epairify loc
+ 	 (cond
+-	    (cmap
++	    ((any anonymous-class inits) (new->jsobj loc inits))
++            ((and cmap
++                  (not (any (lambda (init)
++                               (and (literal-method? init)
++                                    (pair? (host-super-refs* init))))
++                          inits)))
+ 	     (cmap->jsobj inits cmap))
++            ((or (any literal-method? inits) (any anonymous-function? inits))
++             ;; Evaluate each computed key once, before creating its method.
++             (new->jsobj loc inits))
+ 	    ((every (lambda (i)
+ 		       (when (isa? i J2SDataPropertyInit)
+ 			  (with-access::J2SDataPropertyInit i (name)

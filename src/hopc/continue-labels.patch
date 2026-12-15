@@ -1,0 +1,18 @@
+--- a/js2scheme/loopexit.scm
++++ b/js2scheme/loopexit.scm
+@@ -124,8 +124,13 @@
+    (with-access::J2SContinue this (id loc target)
+       (cond
+ 	 (id
+-	  (let ((t (find-target id targets)))
+-	     (if t
++          ;; Multiple labels can designate the same iteration. Only
++          ;; its innermost label is copied onto the loop itself.
++          (let ((t (let unwrap ((node (find-target id targets)))
++                      (if (isa? node J2SLabel)
++                          (with-access::J2SLabel node (body) (unwrap body))
++                          node))))
++             (if (isa? t J2SLoop)
+ 		 (with-access::J2SLoop t (need-bind-exit-continue)
+ 		    (set! target t)
+ 		    (set! need-bind-exit-continue #t))

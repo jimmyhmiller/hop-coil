@@ -1,0 +1,54 @@
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -128,6 +128,18 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    js-unop ...                                                      */
+ ;*---------------------------------------------------------------------*/
++;; The unbound fallback of typeof and delete has different semantics
++;; from GetValue. Resolve the object environment exactly once.
++(define (host-with-operator ref ctx select fallback)
++   (with-access::J2SWithRef ref (id withs expr)
++      (let ((key (& id (context-program ctx))))
++         (let loop ((bases withs))
++            (if (null? bases)
++                (fallback expr)
++                `(if (js-host-with-has ,(car bases) ,key)
++                     ,(select (car bases) key)
++                     ,(loop (cdr bases))))))))
++
+ (define (js-unop loc op type expr mode return ctx)
+    
+    (define (err id)
+@@ -151,6 +163,10 @@
+    (define (delete->scheme expr)
+       ;; http://www.ecma-international.org/ecma-262/5.1/#sec-8.12.7
+       (cond
++         ((and (context-get ctx :scheme-host) (isa? expr J2SWithRef))
++          (host-with-operator expr ctx
++             (lambda (base key) `(js-delete! ,base ,key #f %this))
++             delete->scheme))
+ 	 ((isa? expr J2SWithRef)
+ 	  (with-access::J2SWithRef expr (id withs expr loc)
+ 	     (let loop ((withs withs))
+@@ -209,6 +225,10 @@
+ 	     ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.4.3
+ 	     (with-access::J2SUnresolvedRef expr (id loc cache)
+ 		`(js-typeof ,(j2s-unresolved id #f cache loc ctx) %this)))
++            ((and (context-get ctx :scheme-host) (isa? expr J2SWithRef))
++             (host-with-operator expr ctx
++                (lambda (base key) `(js-typeof (js-host-with-get ,base ,key ,(strict-mode? mode)) %this))
++                typeof->scheme))
+ 	    ((isa? expr J2SParen)
+ 	     (with-access::J2SParen expr (expr)
+ 		(typeof->scheme expr)))
+@@ -1224,6 +1244,10 @@
+ 		
+    (define (typeof-expr expr mode return ctx)
+       (cond
++         ((and (context-get ctx :scheme-host) (isa? expr J2SWithRef))
++          (host-with-operator expr ctx
++             (lambda (base key) `(js-host-with-get ,base ,key ,(strict-mode? mode)))
++             (lambda (fallback) (typeof-expr fallback mode return ctx))))
+ 	 ((isa? expr J2SUnresolvedRef)
+ 	  ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.4.3
+ 	  (with-access::J2SUnresolvedRef expr (id loc cache)

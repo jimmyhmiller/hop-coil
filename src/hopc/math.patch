@@ -1,0 +1,40 @@
+diff --git a/js2scheme/scheme-math.scm b/js2scheme/scheme-math.scm
+index 783facf..0171957 100644
+--- a/js2scheme/scheme-math.scm
++++ b/js2scheme/scheme-math.scm
+@@ -16,7 +16,7 @@
+ 
+    (library hop)
+    
+-   (include "ast.sch")
++   (include "ast.sch" "context.sch")
+    
+    (import __js2scheme_ast
+ 	   __js2scheme_dump
+@@ -78,7 +78,12 @@
+ 			  `(js-math-abs
+ 			      ,(j2s-scheme (car args) mode return conf)
+ 			      %this)))))
+-	       ((string=? val "floor")
++	       ((and (string=? val "floor") (context-get conf :scheme-host))
++                ;; Division by a power of two can have a negative or
++                ;; fractional dividend. Let the host check the callee
++                ;; and floor the actual JS quotient, including -0.
++                #f)
++               ((string=? val "floor")
+ 		(when (=fx (length args) 1)
+ 		   (cast-math
+ 		      (j2s-math-inline-floor
+@@ -100,6 +105,12 @@
+ 	       ((string=? val "random")
+ 		(when (=fx (length args) 0)
+ 		   `(randomfl)))
++               ;; The reference-selector expansion bypasses ToNumber
++               ;; and cannot distinguish the two signs of zero. Use the
++               ;; host's identity-guarded primitive for these calls.
++               ((and (or (string=? val "max") (string=? val "min"))
++                     (context-get conf :scheme-host))
++                #f)
+ 	       ((string=? val "max")
+ 		(when (=fx (length args) 2)
+ 		   (j2s-math-inline-min-max loc 'MAX

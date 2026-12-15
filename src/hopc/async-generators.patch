@@ -1,0 +1,531 @@
+--- a/js2scheme/ast.scm
++++ b/js2scheme/ast.scm
+@@ -244,6 +244,7 @@
+ 	      (expr::J2SExpr (info '("ast"))))
+ 	   
+ 	   (class J2SReturnYield::J2SStmt
++              (host-await::bool (default #f))
+ 	      (expr::J2SExpr (info '("ast")))
+ 	      (generator::bool read-only (default #f))
+ 	      (kont::J2SExpr (info '("ast"))))
+@@ -262,6 +263,10 @@
+ 	      (expr::J2SExpr (info '("ast"))))
+ 	   
+ 	   (class J2SFun::J2SExpr
++              (host-async::bool (default #f) (info '("notraverse")))
++              ;; An async body's internal generator does not introduce
++              ;; a JavaScript arguments object.
++              (lexical-arguments::bool (default #f) (info '("notraverse")))
+ 	      (rtype (default 'unknown) (info '("notraverse")))
+ 	      (rutype (default 'unknown) (info '("notraverse")))
+ 	      (rrange::obj (default #unspecified) (info '("notraverse")))
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -1502,8 +1502,12 @@
+       ;; function NAME( a0, ... ) { return spawn( function*() { BODY }, this); }
+       ;; For additional details, see:
+       ;;   https://tc39.github.io/ecmascript-asyncawait
+-      (with-access::J2SFun fun (generator body mode thisp name)
++      (with-access::J2SFun fun (generator body mode thisp name host-async)
++         (when (config-get conf :scheme-host) (set! host-async #t))
+ 	 (cond
++            ((and generator host-async)
++             (async-generator-returns! body)
++             fun)
+ 	    ((and (not (config-get conf :es2017-async))
+ 		  (not (string=? lang "hopscript"))
+ 		  (not typescript)
+@@ -1682,18 +1686,21 @@
+ 					      (decls (cons decl (cddr decls))))
+ 					args)))))))))))
+    
+-   (define (arrow-function rt args::pair-nil loc)
++   (define (arrow-function rt args::pair-nil loc #!optional async?)
+       ;; ES6 arrow functions
+       (consume-any!)
+-      (let ((params (arrow-params args)))
++      (let* ((params (arrow-params args))
++             (body (arrow-body params args async?)))
+ 	 (instantiate::J2SArrow
+ 	    (idthis '%)
+ 	    (loc loc)
+ 	    (name '||)
+-	    (mode (if (eq? current-mode 'hopscript) 'hopscript 'strict))
++	    (mode (if (config-get conf :scheme-host)
++                      (or (javascript-mode body) current-mode)
++                      (if (eq? current-mode 'hopscript) 'hopscript 'strict)))
+ 	    (params params)
+ 	    (rutype rt)
+-	    (body (arrow-body params args))
++	    (body body)
+ 	    (vararg (rest-params params)))))
+ 
+    (define (arrow-typescript-function token expr)
+@@ -4949,6 +4956,22 @@
+       (disable-reserved-ident node mode))
+    node)
+ 
++;; The operand of an async generator return is awaited inside the
++;; function, so a rejection goes through the enclosing catch/finally.
++;; Do this before synthetic returns and nested functions are lowered.
++(define-walk-method (async-generator-returns! this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (async-generator-returns! this::J2SFun)
++   this)
++
++(define-walk-method (async-generator-returns! this::J2SReturn)
++   (with-access::J2SReturn this (loc expr)
++      (unless (isa? expr J2SUndefined)
++         (set! expr (instantiate::J2SYield
++                       (loc loc) (expr expr) (generator #f) (await #t))))
++      this))
++
+ ;*---------------------------------------------------------------------*/
+ ;*    disable-es6-let ...                                              */
+ ;*---------------------------------------------------------------------*/
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -615,12 +615,33 @@
+ 	     (J2SStmtExpr n))))
+    
+    (define (make-yield-kont k loc)
+-      (let ((arg (J2SParam '(call ref) (gensym '%arg) :vtype 'any))
+-	    (exn (J2SParam '(ref) (gensym '%exn) :vtype 'bool)))
+-	 (J2SKont arg exn
+-	    (r (J2SIf (J2SBinary 'eq? (J2SRef exn) (J2SBool #t))
+-		  (J2SThrow (J2SRef arg))
+-		  (stmtify (kcall k (J2SRef arg))))))))
++      (let* ((arg (J2SParam '(call ref) (gensym '%arg) :vtype 'any))
++             (host (config-get conf :scheme-host))
++             (exn (J2SParam '(ref) (gensym '%exn) :vtype (if host 'any 'bool)))
++             (next (J2SIf (J2SBinary 'eq? (J2SRef exn) (J2SBool #t))
++                      (J2SThrow (J2SRef arg))
++                      (stmtify (kcall k (J2SRef arg))))))
++         ;; The Scheme host distinguishes normal, throw and return
++         ;; resumptions. A return must cross pending finally blocks.
++         (J2SKont arg exn
++            (r (if host
++                   (let ((resume
++                   (J2SIf (J2SHopCall (J2SHopRef 'js-host-generator-return?)
++                             (J2SRef exn))
++                      (let ((target (assq '%return kbreaks)))
++                         (if target
++                             (%J2STail
++                                (J2SKontCall (cdr target) (J2SHopRef '%gen)
++                                   (J2SNumber 1) (J2SRef arg)) fun)
++                             (J2SReturnYield (J2SRef arg) (J2SUndefined) #f)))
++                      next)))
++                      (if (config-get conf :scheme-patterns)
++                          (J2SSeq
++                             (J2SStmtExpr (J2SHopCall (J2SHopRef 'js-host-resume-patterns)
++                                             (J2SHopRef '%gen) (J2SRef exn)))
++                             resume)
++                          resume))
++                   next)))))
+ 
+    (define (make-yield*-kont k loc)
+       (let ((arg (J2SParam '(call ref) (gensym '%arg) :vtype 'any))
+@@ -628,13 +649,16 @@
+ 	 (J2SKont arg exn
+ 	    (stmtify (kcall k (J2SRef arg))))))
+    
+-   (with-access::J2SYield this (loc expr generator)
+-      (let ((kont (if generator
++   (with-access::J2SYield this (loc expr generator await)
++      (let ((kont (if (and generator (not (config-get conf :scheme-host)))
+ 		      (make-yield*-kont k loc)
+ 		      (make-yield-kont k loc))))
+ 	 (cps expr
+ 	    (KontExpr (lambda (kexpr::J2SExpr)
+-			 (J2SReturnYield kexpr kont generator))
++			 (let ((node (J2SReturnYield kexpr kont generator)))
++                            (with-access::J2SReturnYield node (host-await)
++                               (set! host-await await))
++                            node))
+ 	       this k)
+ 	    r kbreaks kcontinues fun conf))))
+ 
+@@ -646,7 +670,12 @@
+    (with-access::J2SReturn this (loc expr)
+       (cps expr
+ 	 (KontExpr (lambda (kexpr::J2SExpr)
+-		      (J2SReturnYield kexpr (J2SUndefined) #f))
++		      (let ((target (assq '%return kbreaks)))
++                         (if target
++                             (%J2STail
++                                (J2SKontCall (cdr target) (J2SHopRef '%gen)
++                                   (J2SNumber 1) kexpr) fun)
++                             (J2SReturnYield kexpr (J2SUndefined) #f))))
+ 	    this k)
+ 	 r kbreaks kcontinues fun conf)))
+ 
+@@ -1225,7 +1254,158 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SForIn ...                                               */
+ ;*---------------------------------------------------------------------*/
++(define (cps-host-finally this body finally loc k r kbreaks kcontinues fun conf)
++   (let* ((endloc (node-endloc this))
++          (name (gensym '%kfinally))
++          (unwind (and (isa? this J2SForIn) (config-get conf :scheme-unwind)))
++          (active (J2SLetOpt '(ref assig) (gensym '%active) (J2SBool #t)))
++          (kind (J2SParam '(ref) (gensym '%kind) :vtype 'any))
++          (val (J2SParam '(ref) (gensym '%val) :vtype 'any))
++          (cleanup (J2SBlock
++                      (if unwind (J2SNop)
++                          (J2SStmtExpr (J2SAssig (J2SRef active) (J2SBool #f))))
++                      (finally kind)
++                      (J2SIf (J2SBinary/type '=== 'bool (J2SRef kind) (J2SNumber 1))
++                         (J2SReturn #f (J2SRef val) fun)
++                         (J2SIf (J2SBinary/type '=== 'bool (J2SRef kind) (J2SNumber 2))
++                            (J2SThrow (J2SRef val))
++                            (J2SNop)))))
++          (fn (J2SArrowKont name
++                 (list (J2SParam '(ref) '%yield :vtype 'any)
++                    (J2SParam '(ref) '%this :vtype 'any) kind val)
++                 (J2SBlock (cps cleanup k r kbreaks kcontinues fun conf))))
++          (decl (J2SLetOpt '(call) name fn)))
++      (define (finish code value)
++         (%J2STail (J2SKontCall decl (J2SHopRef '%gen) (J2SNumber code) value) fun))
++      (define (handle n)
++         (if unwind
++             n
++             (let ((err (J2SParam '(ref) (gensym '%exc) :vtype 'any)))
++                (J2STry (blockify body n)
++                   (J2SCatch err
++                      (J2SBlock (J2SIf (J2SRef active)
++                                   (finish 2 (J2SRef err))
++                                   (J2SThrow (J2SRef err)))))))))
++      (J2SLetBlock (if unwind (list decl) (list active decl))
++         (handle
++            (cps body
++               (KontStmt (lambda (n) (J2SSeq n (finish 0 (J2SUndefined)))) this k)
++               (lambda (n) (r (handle n)))
++               (cons (cons '%return decl) kbreaks) kcontinues fun conf)))))
++
++;; Replacing a for-of by a counted continuation loop also changes
++;; the target of break and continue. Nested loops retain their targets.
++(define-walk-method (retarget-loop! this::J2SNode old new)
++   (call-default-walker))
++
++(define-walk-method (retarget-loop! this::J2SBreak old new)
++   (with-access::J2SBreak this (target)
++      (when (eq? target old) (set! target new))
++      this))
++
+ (define-method (cps this::J2SForIn k r kbreaks kcontinues fun conf)
++   (define (cps-host-for-await this::J2SForIn)
++      (with-access::J2SForIn this (loc lhs obj body)
++         (define (suspend expr)
++            (instantiate::J2SYield
++               (loc loc) (generator #f) (await #t) (expr expr)))
++         (define (more value)
++            (J2SHopCall/type 'bool (J2SHopRef 'js-host-suspended-more?)
++               (J2SRef value)))
++         (let* ((endloc (node-endloc this))
++                (cursor (J2SLetOpt '(ref) (gensym '%cursor)
++                           (J2SHopCall (J2SHopRef 'js-host-async-open) obj)))
++                (step (J2SLetOpt '(ref assig) (gensym '%step) (J2SUndefined)))
++                (value (J2SLetOpt '(ref assig) (gensym '%value) (J2SUndefined)))
++                (block (J2SBlock))
++                (loop (J2SFor (J2SUndefined) (J2SBool #t) (J2SUndefined) block)))
++            ;; On exit a pending throw takes precedence over a failing
++            ;; return method or a rejected cleanup promise. A missing
++            ;; return method requires no additional microtask.
++            (define (close kind)
++               (let ((err (J2SParam '(ref) (gensym '%err) :vtype 'any)))
++                  (J2STry
++                     (J2SBlock
++                        (J2SStmtExpr (J2SAssig (J2SRef step)
++                           (J2SHopCall (J2SHopRef 'js-host-async-close)
++                              (J2SRef cursor))))
++                        (J2SIf (more step)
++                           (J2SBlock
++                              (J2SStmtExpr (J2SAssig (J2SRef step)
++                                 (suspend (J2SRef step))))
++                              (J2SStmtExpr (J2SHopCall
++                                 (J2SHopRef 'js-host-check-step) (J2SRef step))))
++                           (J2SNop)))
++                     (J2SCatch err
++                        (J2SBlock
++                           (J2SIf (J2SBinary/type '=== 'bool (J2SRef kind) (J2SNumber 2))
++                              (J2SNop)
++                              (J2SThrow (J2SRef err))))))))
++            (retarget-loop! body this loop)
++            (with-access::J2SBlock block (nodes)
++               (set! nodes
++                  (list
++                     (J2SStmtExpr (J2SAssig (J2SRef step)
++                        (suspend (J2SHopCall (J2SHopRef 'js-host-async-step)
++                           (J2SRef cursor)))))
++                     (J2SStmtExpr (J2SAssig (J2SRef value)
++                        (J2SHopCall (J2SHopRef 'js-host-async-read)
++                           (J2SRef cursor) (J2SRef step))))
++                     (J2SIf (more value)
++                        (J2SBlock (J2SStmtExpr (J2SAssig lhs (J2SRef value))) body)
++                        (instantiate::J2SBreak (loc loc) (target loop))))))
++            (J2SLetBlock (list cursor step value)
++               (cps-host-finally this loop close loc k r kbreaks kcontinues fun conf)))))
++
++   ;; A suspended enumeration needs the same descriptor and prototype
++   ;; checks after each yield or await. It has no IteratorClose.
++   (define (cps-host-for-in this::J2SForIn)
++      (with-access::J2SForIn this (loc lhs obj body)
++         (let* ((endloc (node-endloc this))
++                (cursor (J2SLetOpt '(ref) (gensym '%keys)
++                           (J2SHopCall (J2SHopRef 'js-host-enumerate) obj)))
++                (advance (lambda ()
++                            (J2SHopCall (J2SHopRef 'js-host-enumerate-step)
++                               (J2SRef cursor))))
++                (value (J2SLetOpt '(ref assig) (gensym '%key) (advance)))
++                (loop (J2SFor (J2SUndefined)
++                         (J2SHopCall/type 'bool (J2SHopRef 'js-host-enumerate-more?)
++                            (J2SRef value))
++                         (J2SAssig (J2SRef value) (advance))
++                         (J2SBlock
++                            (J2SStmtExpr (J2SAssig lhs (J2SRef value)))
++                            body))))
++            (retarget-loop! body this loop)
++            (J2SLetBlock (list cursor value)
++               (cps loop k r kbreaks kcontinues fun conf)))))
++
++   (define (cps-host-for-of this::J2SForIn)
++      (with-access::J2SForIn this (loc lhs obj body)
++         (let* ((endloc (node-endloc this))
++                (owner (if (config-get conf :scheme-unwind) (J2SHopRef '%gen) (J2SUndefined)))
++                (cursor (J2SLetOpt '(ref) (gensym '%cursor)
++                           (J2SHopCall (J2SHopRef 'js-host-suspended-iterator) obj owner)))
++                (advance (lambda ()
++                            (J2SHopCall (J2SHopRef 'js-host-suspended-step)
++                               (J2SRef cursor))))
++                (value (J2SLetOpt '(ref assig) (gensym '%item) (advance)))
++                (loop (J2SFor (J2SUndefined)
++                         (J2SHopCall/type 'bool (J2SHopRef 'js-host-suspended-more?)
++                            (J2SRef value))
++                         (J2SAssig (J2SRef value) (advance))
++                         (J2SBlock
++                            (J2SStmtExpr (J2SAssig lhs (J2SRef value)))
++                            body))))
++            (retarget-loop! body this loop)
++            (J2SLetBlock (list cursor value)
++               (cps-host-finally this loop
++                  (lambda (kind)
++                     (J2SStmtExpr
++                        (J2SHopCall (J2SHopRef 'js-host-suspended-close)
++                           (J2SRef cursor) (J2SRef kind) owner)))
++                  loc k r kbreaks kcontinues fun conf)))))
++
++
+ 
+    (define (cps-for-in this::J2SForIn)
+       (with-access::J2SForIn this (loc lhs obj body)
+@@ -1294,17 +1474,22 @@
+ 	 ((yield-expr? obj kbreaks kcontinues)
+ 	  (cps obj
+ 	     (KontExpr (lambda (kobj)
+-			  (cps (duplicate::J2SForIn this (obj kobj))
+-			     k r kbreaks kcontinues fun conf))
++                          (let ((loop (duplicate::J2SForIn this (obj kobj))))
++                             (retarget-loop! body this loop)
++                             (cps loop k r kbreaks kcontinues fun conf)))
+ 		this k)
+ 	     r kbreaks kcontinues fun conf))
++         ((eq? op 'await-of)
++          (cps-host-for-await this))
+ 	 ((let* ((cell (cons this #t))
+ 		 (kbreaks+ (cons cell kbreaks))
+ 		 (kcontinues+ (cons cell kcontinues)))
+ 	     (yield-expr? body kbreaks+ kcontinues+))
+-	  (if (eq? op 'in)
+-	      (cps-for-in this)
+-	      (cps-for-of this)))
++          (cond
++             ((and (eq? op 'in) (config-get conf :scheme-host)) (cps-host-for-in this))
++             ((eq? op 'in) (cps-for-in this))
++             ((config-get conf :scheme-host) (cps-host-for-of this))
++             (else (cps-for-of this))))
+ 	 (else
+ 	  (set! lhs (cps-fun! lhs r conf))
+ 	  (set! body (cps-fun! body r conf))
+@@ -1754,6 +1939,45 @@
+ 		     this k)
+ 		  r kbreaks kcontinues fun conf)))))
+    
++   ;; Both edges of a try/catch flow into the same continuation.
++   ;; Building that continuation twice would CPS-transform the same
++   ;; mutable AST twice, leaving references to the first set of locals.
++   (define (cps-host-catch this body catch loc)
++      (let* ((endloc (node-endloc this))
++             (active (J2SLetOpt '(ref assig) (gensym '%active) (J2SBool #t)))
++             (after (gensym '%kafter))
++             (leave (J2SArrowKont after
++                       (list (J2SParam '(ref) '%yield :vtype 'any)
++                          (J2SParam '(ref) '%this :vtype 'any))
++                       (J2SBlock
++                          (J2SStmtExpr (J2SAssig (J2SRef active) (J2SBool #f)))
++                          (kcall k (J2SNop)))))
++             (next (J2SLetOpt '(call) after leave))
++             (exit (KontStmt (lambda (n)
++                                (J2SSeq n (%J2STail (J2SKontCall next) fun)))
++                      this k))
++             (name (gensym '%kcatch))
++             (handler (with-access::J2SCatch catch (param (cbody body))
++                         (J2SArrowKont name
++                            (list (J2SParam '(ref) '%yield :vtype 'any)
++                               (J2SParam '(ref) '%this :vtype 'any) param)
++                            (J2SBlock
++                               (J2SStmtExpr (J2SAssig (J2SRef active) (J2SBool #f)))
++                               (cps cbody exit r kbreaks kcontinues fun conf)))))
++             (decl (J2SLetOpt '(call) name handler)))
++         (define (handle n)
++            (let ((err (J2SParam '(ref) (gensym '%exc) :vtype 'any)))
++               (J2STry (blockify body n)
++                  (J2SCatch err
++                     (J2SBlock
++                        (J2SIf (J2SRef active)
++                           (%J2STail (J2SKontCall decl (J2SHopRef '%gen) (J2SRef err)) fun)
++                           (J2SThrow (J2SRef err))))))))
++         (J2SLetBlock (list active next decl)
++            (handle
++               (cps body exit (lambda (n) (r (handle n)))
++                  kbreaks kcontinues fun conf)))))
++
+    (define (cps-try-catch this body catch loc)
+       ;; try/catch only
+       (let* ((endloc (node-endloc this))
+@@ -1841,6 +2065,10 @@
+ 	 (FinallyCatch finally k r kbreaks kcontinues fun)
+ 	 (cps finally k r kbreaks kcontinues fun conf)))
+ 
++   ;; A generator may resume with a return at any yield. Pass a
++   ;; completion and its value to a shared continuation for the finalizer.
++   ;; An injected return must bypass user catch blocks. The finalizer
++   ;; itself uses the outer return continuation, even when it suspends.
+    (define (cps-try-finally-throw this body finally loc)
+       (let ((eparam (J2SParam '(ref) (gensym '%exc) :vtype 'any))
+ 	    (ret (J2SLetOpt '(ref assig) (gensym '%ret) (J2SBool #f)))
+@@ -1878,9 +2106,14 @@
+ 	 ((and (isa? catch J2SNop) (isa? finally J2SNop))
+ 	  (cps body k r kbreaks kcontinues fun conf))
+ 	 ((isa? finally J2SNop)
+-	  (cps-try-catch this body catch loc))
++          (if (config-get conf :scheme-host)
++              (cps-host-catch this body catch loc)
++              (cps-try-catch this body catch loc)))
+ 	 ((isa? catch J2SNop)
+-	  (cps-try-finally-throw this body finally loc))
++          (if (config-get conf :scheme-host)
++              (cps-host-finally this body (lambda (kind) finally)
++                 loc k r kbreaks kcontinues fun conf)
++              (cps-try-finally-throw this body finally loc)))
+ 	 (else
+ 	  (cps-try-catch-finally this body catch finally loc)))))
+ 
+@@ -2000,6 +2233,10 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    yield-expr* ::J2SYield ...                                       */
+ ;*---------------------------------------------------------------------*/
++(define-walk-method (yield-expr* this::J2SForIn kbreaks kcontinues localrets)
++   (with-access::J2SForIn this (op)
++      (if (eq? op 'await-of) (list this) (call-default-walker))))
++
+ (define-walk-method (yield-expr* this::J2SYield kbreaks kcontinues localrets)
+    (list this))
+ 
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3672,9 +3672,12 @@
+ 		      (with-access::J2SRef expr (decl)
+ 			 (eq? decl param))))))))
+    
+-    (with-access::J2SReturnYield this (loc expr kont generator)
++    (with-access::J2SReturnYield this (loc expr kont generator host-await)
+        (epairify loc
+-	  `(,(if generator 'js-generator-yield* 'js-generator-yield)
++	  `(,(cond
++                 (generator 'js-generator-yield*)
++                 ((and host-await (context-get ctx :scheme-host)) 'js-host-generator-await)
++                 (else 'js-generator-yield))
+ 	    %gen
+ 	    %yield
+ 	    ,(j2s-scheme expr mode return ctx)
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -266,7 +266,7 @@
+       (with-access::J2SDeclFun this (loc id scope val key)
+ 	 (let ((val (declfun-fun this)))
+ 	    (with-access::J2SFun val (params mode vararg body name generator
+-					constrsize method)
++                                        constrsize method host-async)
+ 	       (let* ((fastid (j2s-decl-fast-id this ctx))
+ 		      (lparams (length params))
+ 		      (arity (j2s-function-arity val ctx))
+@@ -274,7 +274,7 @@
+ 		      (alloc (allocator this))
+ 		      (src (j2s-function-src loc val ctx)))
+ 		  (cond
+-		     (generator
++		     ((or generator host-async)
+ 		      `(js-make-function %this ,fastid
+ 			  ,arity ,(j2s-function-info val name loc ctx)
+ 			  :strict ',mode
+@@ -577,7 +577,8 @@
+ 	  (values '() body)))
+    
+    (define (generator-body size init body)
+-      (let ((gen `(js-make-generator ,size
++      (let ((gen `(,(with-access::J2SFun this (host-async)
++                       (if host-async 'js-host-async-generator 'js-make-generator)) ,size
+ 		     (lambda (%v %e %gen %yield %this) ,body)
+ 		     ,(j2s-generator-prototype-id this)
+ 		     %this)))
+@@ -767,7 +768,12 @@
+ 	    (cond
+ 	       ((eq? type 'procedure)
+ 		(jsfun->lambda this mode return ctx #f))
+-	       ((and (isa? this J2SArrow)
++	       ((and (isa? this J2SArrow) __proto__)
++                `(js-make-function %this ,(or tmp (jsfun->lambda this mode return ctx #f))
++                    ,arity ,(j2s-function-info this name loc ctx)
++                    :__proto__ ,__proto__
++                    :alloc js-not-a-constructor-alloc))
++               ((and (isa? this J2SArrow)
+ 		     (not (context-get ctx :profile-call #f)))
+ 		(if (>fx (context-get ctx :debug 0) 0)
+ 		    `(,(if (eq? mode 'hopscript)
+@@ -1168,11 +1174,15 @@
+ ;*    j2s-fun-__proto__ ...                                            */
+ ;*---------------------------------------------------------------------*/
+ (define (j2s-fun-__proto__ this)
+-   (with-access::J2SFun this (generator)
+-      (if generator
+-	  `(with-access::JsGlobalObject %this (js-generatorfunction-prototype)
+-	      js-generatorfunction-prototype)
+-	  #f)))
++   (with-access::J2SFun this (generator host-async)
++      (cond
++         (host-async
++          (if generator '(js-host-async-generator-function-prototype)
++              '(js-host-async-function-prototype)))
++         (generator
++          `(with-access::JsGlobalObject %this (js-generatorfunction-prototype)
++              js-generatorfunction-prototype))
++         (else #f))))
+    
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-fun-no-closure? ...                                          */
+@@ -1268,7 +1278,10 @@
+ ;*    j2s-generator-prototype->scheme ...                              */
+ ;*---------------------------------------------------------------------*/
+ (define (j2s-generator-prototype->scheme this::J2SFun)
+-   `(with-access::JsGlobalObject %this (js-generator-prototype)
+-       (instantiateJsObject
+-	  (__proto__ js-generator-prototype)
+-	  (elements ($create-vector 1)))))
++   (with-access::J2SFun this (host-async)
++      (if host-async
++          '(js-host-async-generator-prototype)
++          `(with-access::JsGlobalObject %this (js-generator-prototype)
++              (instantiateJsObject
++                 (__proto__ js-generator-prototype)
++                 (elements ($create-vector 1)))))))

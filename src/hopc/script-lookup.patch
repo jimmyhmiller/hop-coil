@@ -1,0 +1,27 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -579,7 +579,9 @@
+ (define-method (j2s-scheme this::J2SUnresolvedRef mode return ctx)
+    (with-access::J2SUnresolvedRef this (loc cache id)
+       (cond
+-	 ((is-builtin-ref? this 'JSON)
++         ;; Script global bindings can be replaced or deleted. Keep
++         ;; ordinary GetBindingValue semantics on the Scheme host.
++         ((and (not (context-get ctx :scheme-host)) (is-builtin-ref? this 'JSON))
+ 	  (epairify loc
+ 	     `(with-access::JsGlobalObject %this (js-json)
+ 		 js-json)))
+@@ -2935,8 +2937,11 @@
+ 		  (j2s-regexp-object-get obj field mode return ctx))
+ 	     =>
+ 	     (lambda (sexp) sexp))
+-	    ((and (symbol-object? obj ctx)
+-		  (j2s-symbol-object-get obj field mode return ctx))
++            ;; A read-only property of the original Symbol constructor
++            ;; need not belong to the current value of the global name.
++            ((and (not (context-get ctx :scheme-host))
++                  (symbol-object? obj ctx)
++                  (j2s-symbol-object-get obj field mode return ctx))
+ 	     =>
+ 	     (lambda (sexp) sexp))
+ 	    ((and (stat-call? obj) (stat-field field))

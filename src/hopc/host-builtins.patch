@@ -1,0 +1,26 @@
+--- a/js2scheme/header.scm
++++ b/js2scheme/header.scm
+@@ -104,7 +104,16 @@
+ 		      (not (eq? mode 'hopscript))))
+ 	 (progmod (with-access::J2SProgram prog (mode)
+ 		     mode)))
+-      (list
++      (append
++	 (if (config-get conf :scheme-host)
++	     (map (lambda (name)
++		     (js-def-extern name #t writable
++			`(js-get %this (& ,(symbol->string name)) %scope)
++			:sweepable 'always))
++		'(Iterator WeakRef FinalizationRegistry AggregateError
++		   Float16Array SharedArrayBuffer))
++	     '())
++	 (list
+ 	 %require
+ 	 %filename
+ 	 %import-meta
+@@ -287,4 +296,4 @@
+ 	    :sweepable 'never)
+ 	 (instantiate::J2SUndefined
+ 	    (type 'undefined)
+-	    (loc loc)))))
++	    (loc loc))))))

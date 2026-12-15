@@ -1,0 +1,40 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -31,6 +31,37 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-parser ...                                                   */
+ ;*    -------------------------------------------------------------    */
++;*    Lexical scope of an iteration source                             */
++;*---------------------------------------------------------------------*/
++;; The iterable expression sees uninitialized lexical bindings. Its
++;; closures retain those cells forever, independently of every iteration.
++;; Ignore unreferenced names so a plain source stays a simple expression.
++(define-walk-method (iteration-references* this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (iteration-references* this::J2SUnresolvedRef)
++   (with-access::J2SUnresolvedRef this (id) (list id)))
++
++(define (iteration-source loc lhs::J2SVarDecls source)
++   (with-access::J2SVarDecls lhs (decls)
++      (let* ((refs (iteration-references* source))
++             (all? (memq 'eval refs))
++             (bindings
++                (filter-map (lambda (decl)
++                               (with-access::J2SDecl decl (id)
++                                  (when (and (j2s-let? decl) (or all? (memq id refs)))
++                                     (instantiate::J2SDecl
++                                        (loc loc) (id id) (binder 'let)))))
++                   decls))
++             (endloc loc))
++         (if (null? bindings)
++             source
++             (J2SBindExit #f
++                (J2SBlock
++                   (instantiate::J2SVarDecls (loc loc) (decls bindings))
++                   (J2SStmtExpr source)))))))
++
++;*---------------------------------------------------------------------*/
+ ;*    JavaScript parser                                                */
+ ;*---------------------------------------------------------------------*/
+ (define (j2s-parser input-port conf::pair-nil #!optional plugins)

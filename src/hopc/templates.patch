@@ -1,0 +1,119 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -561,7 +561,7 @@
+ 	 (if n1
+ 	    (let loop ((n n1)
+ 		       (j (+fx j 1)))
+-	       (if (=fx j len)
++	       (if (or (=fx j len) (>fx n #x10ffff))
+ 		   (values #f 0)
+ 		   (let ((c (string-ref str j)))
+ 		      (cond
+@@ -727,7 +727,12 @@
+ 				 (l (string-length s)))
+ 			     (blit-string! s 0 res w l)
+ 			     (loop (+fx j (+fx lo 1)) (+fx w l)
+-				(or (>fx n 0) (>fx lo 1))))))
++				(or octal (>fx n 0) (>fx lo 1)
++                                    (and (<fx (+fx j 2) len)
++                                         (char-numeric? (string-ref str (+fx j 2)))))))))
++                      ((#\8 #\9)
++                       (string-set! res w c)
++                       (loop (+fx j 2) (+fx w 1) #t))
+ 		      (else
+ 		       (loop (+fx j 1) w octal))))))))))
+ 
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3273,12 +3273,13 @@
+    (define (tag-call-arguments loc)
+       (let* ((exprs (template-expressions #t))
+ 	     (strs (filter (lambda (e) (isa? e J2SString)) exprs))
+-	     (strse (map (lambda (s::J2SString)
+-			    (with-access::J2SString s (val)
+-			       (duplicate::J2SString s
+-				  (val (token-value
+-					  (j2s-escape-js-string val input-port))))))
+-		       strs))
++             (strse (map (lambda (s::J2SString)
++                            (with-access::J2SString s (val loc)
++                               (let ((cooked (j2s-escape-js-string val input-port)))
++                                  (if (eq? (token-type cooked) 'ESTRING)
++                                      (duplicate::J2SString s (val (token-value cooked)))
++                                      (instantiate::J2SUndefined (loc loc))))))
++                       strs))
+ 	     (vals (filter-map (lambda (e)
+ 				  (when (cell? e)
+ 				     (cell-ref e)))
+@@ -3299,9 +3300,12 @@
+ 			      (type 'array)
+ 			      (exprs strs)
+ 			      (len (length strs)))
+-			   (instantiate::J2SHopRef
+-			      (loc loc)
+-			      (id '%this)))))
++			   (if (config-get conf :scheme-host)
++                               ;; One site survives cloning and inlining of this AST.
++                               (J2SString (symbol->string (gensym '%template)))
++                               (instantiate::J2SHopRef
++                                  (loc loc)
++                                  (id '%this))))))
+ 	    vals)))
+ 
+    (define (access-or-call expr loc call-allowed?)
+@@ -3357,12 +3361,12 @@
+ 					  (list (J2SUndefined))))
+ 			     (args args))))
+ 		 expr))
+-	    ((TSTRING TEMPLATE)
+-	     (instantiate::J2SCall
+-		(loc loc)
+-		(fun expr)
+-		(thisargs (list (J2SUndefined)))
+-		(args (tag-call-arguments loc))))
++            ((TSTRING TEMPLATE)
++             (loop (instantiate::J2SCall
++                      (loc loc)
++                      (fun expr)
++                      (thisargs (list (J2SUndefined)))
++                      (args (tag-call-arguments loc)))))
+ 	    ((?.)
+ 	     (let* ((token (consume-any!))
+ 		    (loc (token-loc token))
+@@ -3474,14 +3478,8 @@
+ 
+    (define (template-expressions::pair cellp::bool)
+ 
+-      (define (block->expresion stmt)
+-	 (when (isa? stmt J2SBlock)
+-	    (with-access::J2SBlock stmt (nodes)
+-	       (when (and (pair? nodes) (null? (cdr nodes)))
+-		  (when (isa? (car nodes) J2SStmtExpr)
+-		     (with-access::J2SStmtExpr (car nodes) (expr)
+-			expr))))))
+-      
++      ;; A substitution is an expression, including object literals
++      ;; and comma expressions. It is not a braced statement list.
+       (let loop ((tok (consume-any!))
+ 		 (vals '()))
+ 	 (let ((val (instantiate::J2SString
+@@ -3490,13 +3488,12 @@
+ 	    (case (token-type tok)
+ 	       ((TSTRING)
+ 		(reverse! (cons val vals)))
+-	       ((TEMPLATE)
+-		(let* ((stmt (statement))
+-		       (expr (block->expresion stmt)))
+-		   (if expr
+-		       (loop (read/rp (j2s-template-lexer) input-port)
+-			  (cons* (if cellp (make-cell expr) expr) val vals))
+-		       (parse-node-error "Expression expected" stmt))))
++               ((TEMPLATE)
++                (push-open-token (consume-token! 'LBRACE))
++                (let ((expr (expression #f #f)))
++                   (pop-open-token (consume-token! 'RBRACE))
++                   (loop (read/rp (j2s-template-lexer) input-port)
++                      (cons* (if cellp (make-cell expr) expr) val vals))))
+ 	       (else
+ 		(parse-token-error
+ 		   (format "Invalid template string (~a)" (token-type tok))

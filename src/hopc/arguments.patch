@@ -1,0 +1,38 @@
+--- a/js2scheme/arguments.scm
++++ b/js2scheme/arguments.scm
+@@ -86,15 +86,22 @@
+ 		  (decl-usage-rem! lastp 'get)))))
+       (call-default-walker)
+       (when (and argumentsp
+-		 ;; either strict mode or all parameters are read-only
+-		 (or (not (eq? mode 'normal))
++                 ;; Updating a mapped parameter cannot change the
++                 ;; number of supplied arguments. Keep the object when
++                 ;; any other access can observe the alias.
++                 (or (decl-usage-strict? argumentsp '(length))
++		     (not (eq? mode 'normal))
+ 		     (every (lambda (p)
+ 			       (not (decl-usage-has? p '(assig))))
+ 			params)))
+ 	 (with-access::J2SDeclArguments argumentsp (alloc-policy usage useinloop)
+ 	    (cond
+-	       ((usage-strict? usage '(length))
+-		(set! alloc-policy 'lonly))
++               ;; The rest parameter also consumes the arguments vector.
++               ((usage-strict? usage '(length))
++                (set! alloc-policy
++                   (if (and (pair? params) (isa? (car (last-pair params)) J2SDeclRest))
++                       'stack
++                       'lonly)))
+ 	       ((usage-strict? usage '(slice getx length spread))
+ 		(set! alloc-policy 'stack))
+ 	       ((usage-strict? usage '(slice getx length spread apply geti))
+@@ -102,7 +109,7 @@
+ 	 (patch-type body))
+       (when (pair? params)
+ 	 (let ((lastp (car (last-pair params))))
+-	    (when (isa? lastp J2SDeclRest)
++            (when (and (not argumentsp) (isa? lastp J2SDeclRest))
+ 	       (with-access::J2SDeclRest lastp (alloc-policy usage ctype vtype)
+ 		  (cond
+ 		     ((usage-strict? usage '(slice getx length spread apply geti rest))

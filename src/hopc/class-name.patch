@@ -1,0 +1,92 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -1160,6 +1160,8 @@
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (resolve! this::J2SDeclInit env mode withs wenv genv ctx conf)
+    (with-access::J2SDeclInit this (loc id val exports scope)
++      (when (config-get conf :scheme-host)
++         (host-infer-binding-id! val id))
+       (let* ((odecl (find-decl id env))
+ 	     (ndecl::J2SDecl (or odecl this)))
+ 	 ;; strict mode restrictions
+@@ -1193,7 +1195,16 @@
+ 	       ((j2s-let-opt? this)
+ 		(set! val rhs)
+ 		(instantiate::J2SNop (loc loc)))
++               ((isa? ndecl J2SDeclFun)
++                ;; A hoisted function already owns this binding. An
++                ;; initializer on a later var writes it at execution time.
++                (set! val rhs)
++                (decl->assign! this ndecl withs wenv))
+ 	       (else
++                ;; This initializer moves to a separate J2SInit. Retain
++                ;; its expression by declaration identity for direct eval.
++                (when (config-get conf :scheme-host)
++                   (hashtable-put! (config-get conf :scheme-eval-inputs) ndecl rhs))
+ 		(set! val (instantiate::J2SUndefined (loc loc)))
+ 		(instantiate::J2SStmtExpr
+ 		   (loc loc)
+@@ -1225,10 +1236,42 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SClass ...                                          */
+ ;*---------------------------------------------------------------------*/
++(define (host-infer-binding-id! expr id)
++   (cond
++      ((isa? expr J2SParen)
++       (with-access::J2SParen expr (expr) (host-infer-binding-id! expr id)))
++      ((isa? expr J2SFun)
++       ;; Parentheses preserve IsAnonymousFunctionDefinition. Give
++       ;; the function its display name without creating a self binding.
++       (with-access::J2SFun expr (name)
++          (when (and (symbol? name)
++                     (or (memq name '(|| =>))
++                         (string-prefix? "fun@" (symbol->string name)))
++                     (not (string-prefix? "%" (symbol->string id))))
++             (set! name id))))
++      ((isa? expr J2SClass)
++       (with-access::J2SClass expr (name inferred-name)
++          ;; Destructuring and suspension create artificial temporaries.
++          ;; Those never supply a JS name.
++          (unless (or name inferred-name (string-prefix? "%" (symbol->string id)))
++             (set! inferred-name (symbol->string id)))))))
++
+ (define-walk-method (resolve! this::J2SClass env mode withs wenv genv ctx conf)
+-   (with-access::J2SClass this (name decl elements super)
+-      (set! super (resolve! super env mode withs wenv genv ctx conf))
++   (with-access::J2SClass this (name decl elements super loc)
++      ;; Both declarations and named expressions have an independent
++      ;; immutable lexical binding, initially uninitialized in heritage.
++      (when (and name (or (config-get conf :scheme-host) (not decl)))
++         (set! decl
++            (instantiate::J2SDecl
++               (loc loc)
++               (id name)
++               (_scmid (gensym '%class-name))
++               (binder 'let)
++               (writable #f)
++               (usage (usage '(uninit))))))
+       (let ((nenv (if decl (cons decl env) env)))
++         (set! super (resolve! super (if (config-get conf :scheme-host) nenv env)
++                         mode withs wenv genv ctx conf))
+ 	 (set! elements
+ 	    (map! (lambda (m) (resolve! m nenv mode withs wenv genv ctx conf))
+ 	       elements))
+@@ -1347,7 +1390,17 @@
+ 
+    ;; find a good name for function assignment
+    (with-access::J2SAssig this (lhs rhs)
+-      (when (isa? rhs J2SFun)
++      (when (and (config-get conf :scheme-host) (not (isa? this J2SAssigOp)))
++         (cond
++            ((isa? lhs J2SRef)
++             (with-access::J2SRef lhs (decl)
++                (with-access::J2SDecl decl (id) (host-infer-binding-id! rhs id))))
++            ((isa? lhs J2SUnresolvedRef)
++             (with-access::J2SUnresolvedRef lhs (id) (host-infer-binding-id! rhs id)))))
++      ;; A dotted assignment is useful for Hop diagnostics but it
++      ;; does not perform NamedEvaluation. Only the binding cases
++      ;; above contribute to the observable JavaScript name.
++      (when (and (not (config-get conf :scheme-host)) (isa? rhs J2SFun))
+ 	 (with-access::J2SFun rhs (name)
+ 	    (cond
+ 	       ((eq? name '||)

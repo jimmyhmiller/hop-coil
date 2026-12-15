@@ -1,0 +1,26 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -597,7 +597,7 @@
+ 	 (ucs2-string->utf8-string u)))
+ 
+    (define (integer32->utf8 n)
+-      (if (>=fx n #xFFFF)
++      (if (>fx n #xFFFF)
+ 	  (let ((buf (make-string 4)))
+ 	     (string-set! buf 0
+ 		(integer->char (bit-or #xf0 (bit-rsh n 18))))
+@@ -700,12 +700,12 @@
+ 			      (cond
+ 				 ((not n)
+ 				  (err))
+-				 ((and (>=fx n #xd800) (<=fx n #xdfff)
++				 ((and (>=fx n #xd800) (<=fx n #xdbff)
+ 				       (<fx j (-fx len 11))
+ 				       (char=? (string-ref str (+fx j 6)) #\\)
+ 				       (char=? (string-ref str (+fx j 7)) #\u))
+ 				  (let ((n2 (hex4 str (+fx j 8))))
+-				     (if (=fx (bit-and n2 #xdc00) #xdc00)
++				     (if (and n2 (>=fx n2 #xdc00) (<=fx n2 #xdfff))
+ 					 ;; utf16-be character
+ 					 ;; http://en.wikipedia.org/wiki/UTF-16
+ 					 ;; http://fr.wikipedia.org/wiki/UTF-16

@@ -1,0 +1,28 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -1345,7 +1345,9 @@
+ 		    (with-access::J2SLiteralValue name (val)
+ 		       (let ((old (find-property val ninits)))
+ 			  (cond
+-			     ((not old)
++                             ;; Later properties replace earlier ones. Keep
++                             ;; every initializer in evaluation order.
++                             ((or (not old) (config-get conf :scheme-host))
+ 			      (loop (cdr inits) (add-property val (car inits) ninits)))
+ 			     ((not (eq? (object-class old) (object-class (car inits))))
+ 			      (property-error name
+--- a/js2scheme/constant.scm
++++ b/js2scheme/constant.scm
+@@ -229,7 +229,11 @@
+ 			      (index index)
+ 			      (val this))))
+ 		     this))
+-		((and (pair? keys) (every (lambda (x) x) keys))
++                ;; Shape slots are distinct. A repeated key needs a
++                ;; sequence of definitions, even for a read-only literal.
++                ((and (pair? keys) (every (lambda (x) x) keys)
++                      (or (not (config-get conf :scheme-host))
++                          (=fx (length keys) (length (delete-duplicates keys eq?)))))
+ 		 (let ((n (add-cmap! loc (list->vector (map (lambda (k) (cons k #t)) keys)) env #t #f)))
+ 		    (set! cmap
+ 		       (instantiate::J2SLiteralCnst

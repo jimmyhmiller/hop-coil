@@ -1,0 +1,128 @@
+diff --git a/hopscript/arithmetic64.scm b/hopscript/arithmetic64.scm
+index c87e4bf..cf32396 100644
+--- a/hopscript/arithmetic64.scm
++++ b/hopscript/arithmetic64.scm
+@@ -28,7 +28,9 @@
+ 	   __hopscript_lib
+ 	   __hopscript_public)
+    
+-   (extern (macro $real64-set!::real (::real ::double) "BGL_REAL_SET")
++   (extern (include "number-conversion.h")
++           (macro $js-int32::int32 (::double) "hop_double_to_int32")
++           (macro $real64-set!::real (::real ::double) "BGL_REAL_SET")
+ 	   (macro $+fx/ov53::obj (::bint ::bint ::bint) "BGL_ADDFX_OV53")
+ 	   (macro $-fx/ov53::obj (::bint ::bint ::bint) "BGL_SUBFX_OV53"))
+ 
+@@ -249,48 +251,9 @@
+ ;*---------------------------------------------------------------------*/
+ (define (js-number-toint32::int32 obj)
+    
+-   (define (int64->int32::int32 obj::int64)
+-      (let* ((i::elong (int64->elong obj))
+-	     (^31 (fixnum->elong (bit-lsh 1 31)))
+-	     (^32 (fixnum->elong (bit-lsh 1 32)))
+-	     (posint (if (<elong i #e0) (+elong ^32 i) i))
+-	     (int32bit (moduloelong posint ^32))
+-	     (n (if (>=elong int32bit ^31)
+-		    (-elong int32bit ^32)
+-		    int32bit)))
+-	 (elong->int32 n)))
+-   
+    (cond
+-      ((fixnum? obj)
+-       (cond-expand
+-	  (bint61
+-	   (if (and (<=fx obj (-fx (bit-lsh 1 31) 1))
+-		    (>=fx obj (negfx (bit-lsh 1 31))))
+-	       (fixnum->int32 obj)
+-	       (let* ((^31 (bit-lsh 1 31))
+-		      (^32 (bit-lsh 1 32))
+-		      (posint (if (<fx obj 0) (+fx ^32 obj) obj))
+-		      (int32bit (modulofx posint ^32))
+-		      (n (if (>=fx int32bit ^31)
+-			     (-fx int32bit ^32)
+-			     int32bit)))
+-		  (fixnum->int32 n))))
+-	  (else
+-	   (int64->int32 (fixnum->int64 obj)))))
+-      ((flonum? obj)
+-       (cond
+-	  ((or (=fl obj +inf.0) (=fl obj -inf.0) (nanfl? obj))
+-	   (fixnum->int32 0))
+-	  ((<fl obj 0.)
+-	   (let ((i (*fl -1. (floorfl (absfl obj)))))
+-	      (if (>=fl i (negfl (exptfl 2. 31.)))
+-		  (fixnum->int32 (flonum->fixnum i))
+-		  (int64->int32 (flonum->int64 i)))))
+-	  (else
+-	   (let ((i (floorfl obj)))
+-	      (if (<=fl i (-fl (exptfl 2. 31.) 1.))
+-		  (fixnum->int32 (flonum->fixnum i))
+-		  (int64->int32 (flonum->int64 i)))))))
++      ((fixnum? obj) (fixnum->int32 obj))
++      ((flonum? obj) ($js-int32 obj))
+       ((uint32? obj)
+        (js-number-toint32 (uint32->fixnum obj)))
+       ((int32? obj)
+@@ -303,33 +266,9 @@
+ ;*---------------------------------------------------------------------*/
+ (define (js-number-touint32::uint32 obj)
+    
+-   (define 2^32 (exptfl 2. 32.))
+-   
+-   (define (positive-double->uint32::uint32 obj::double)
+-      (if (<fl obj 2^32)
+-	  (flonum->uint32 obj)
+-	  (flonum->uint32 (remainderfl obj 2^32))))
+-   
+-   (define (double->uint32::uint32 obj::double)
+-      (cond
+-	 ((or (=fl obj +inf.0) (=fl obj -inf.0) (not (=fl obj obj)))
+-	  #u32:0)
+-	 ((<fl obj 0.)
+-	  (positive-double->uint32 (+fl 2^32 (*fl -1. (floor (abs obj))))))
+-	 (else
+-	  (positive-double->uint32 obj))))
+-   
+    (cond
+-      ((fixnum? obj)
+-       (if (<=fx obj (-fx (bit-lsh 1 32) 1))
+-	   (fixnum->uint32 obj)
+-	   (let* ((^31 (bit-lsh 1 31))
+-		  (^32 (bit-lsh 1 32))
+-		  (posint (if (<fx obj 0) (+fx ^32 obj) obj))
+-		  (int32bit (modulofx posint ^32)))
+-	      (fixnum->uint32 int32bit))))
+-      ((flonum? obj)
+-       (double->uint32 obj))
++      ((fixnum? obj) (fixnum->uint32 obj))
++      ((flonum? obj) (int32->uint32 ($js-int32 obj)))
+       ((int32? obj)
+        (js-number-touint32 (int32->fixnum obj)))
+       ((uint32? obj)
+diff --git a/hopscript/number-conversion.h b/hopscript/number-conversion.h
+new file mode 100644
+index 0000000..fd6c4fb
+--- /dev/null
++++ b/hopscript/number-conversion.h
+@@ -0,0 +1,20 @@
++#ifndef HOP_NUMBER_CONVERSION_H
++#define HOP_NUMBER_CONVERSION_H
++#include <stdint.h>
++#include <math.h>
++#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
++#include <arm_acle.h>
++#endif
++
++/* ECMAScript ToInt32 truncates toward zero before reducing modulo 2^32.
++   The hardware instruction handles infinities, NaNs and signed zero. */
++static inline int32_t hop_double_to_int32(double x) {
++#if defined(__aarch64__) && defined(__ARM_FEATURE_JCVT)
++    return __jcvt(x);
++#else
++    if (!isfinite(x)) return 0;
++    if (x >= -2147483648.0 && x < 2147483648.0) return (int32_t)x;
++    return (int32_t)(uint32_t)(int64_t)fmod(x, 4294967296.0);
++#endif
++}
++#endif

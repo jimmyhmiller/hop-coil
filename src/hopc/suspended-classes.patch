@@ -1,0 +1,84 @@
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -696,6 +696,81 @@
+ (define-method (cps this::J2SExpr k r kbreaks kcontinues fun conf)
+    (assert-kont k KontExpr this)
+    (kcall k this))
++
++;; A class head runs in the enclosing generator or async function.
++;; Methods and field initializers have independent suspension scopes.
++(define-method (cps this::J2SClass k r kbreaks kcontinues fun conf)
++   (assert-kont k KontExpr this)
++   (with-access::J2SClass this (loc name decl elements super prepared private-environment)
++      (define (suspends? expr)
++         (yield-expr? expr kbreaks kcontinues))
++
++      (define (key-suspends? el)
++         (with-access::J2SClassElement el (prop)
++            (with-access::J2SPropertyInit prop (computed-key name)
++               (and computed-key (suspends? name)))))
++
++      (define (save-key el next)
++         (with-access::J2SClassElement el (prop)
++            (with-access::J2SPropertyInit prop (computed-key name)
++               (if computed-key
++                   (cps name
++                      (KontExpr
++                         (lambda (value)
++                            ;; ToPropertyKey can itself execute JS.
++                            (save-operand (J2SHopCall (J2SHopRef 'js-toname) value)
++                               (lambda (saved)
++                                  (set! name saved)
++                                  (next))))
++                         name k)
++                      r kbreaks kcontinues fun conf)
++                   (next)))))
++
++      (define (save-keys proto)
++         (set! prepared (list proto))
++         (let ((endloc loc))
++            (define (private-binding env)
++               (let* ((id (car env))
++                      (init (instantiate::J2SPragma (loc loc) (expr (cadr env))))
++                      (binding (J2SLetOpt '(ref) id init)))
++                  (with-access::J2SDecl binding (_scmid) (set! _scmid id))
++                  binding))
++            (let ((names (if private-environment
++                             (list (private-binding private-environment)) '())))
++               (J2SLetBlock names
++                  (let loop ((els elements))
++                     (if (null? els)
++                         (begin
++                            (for-each (lambda (el) (cps-fun! el r conf)) elements)
++                            (kcall k this))
++                         (save-key (car els) (lambda () (loop (cdr els))))))))))
++
++      (define (save-heritage)
++         (if (or (isa? super J2SUndefined) (isa? super J2SNull))
++             (save-keys (J2SUndefined))
++             (cps super
++                (KontExpr
++                   (lambda (value)
++                      (save-operand value
++                         (lambda (parent)
++                            (set! super parent)
++                            ;; Validate the superclass and observe .prototype
++                            ;; once, before evaluating the first computed key.
++                            (save-operand
++                               (J2SHopCall (J2SHopRef 'js-host-subclass-prototype) parent)
++                               save-keys))))
++                   super k)
++                r kbreaks kcontinues fun conf)))
++
++      (if (and (config-get conf :scheme-host)
++               (or (suspends? super) (any key-suspends? elements)))
++          (let ((endloc loc))
++             ;; References from earlier keys see the same uninitialized
++             ;; lexical binding later populated at class initialization.
++             (if (and name decl)
++                 (J2SLetBlock (list decl) (save-heritage))
++                 (save-heritage)))
++          (kcall k (cps-fun! this r conf)))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SLiteral ...                                             */

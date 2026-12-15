@@ -1,0 +1,39 @@
+--- a/js2scheme/constant.scm
++++ b/js2scheme/constant.scm
+@@ -309,13 +309,13 @@
+ 	  (with-access::J2SNumber expr (val)
+ 	     (case op
+ 		((+)
+-		 (if (= val 0)
+-		     (J2SNumber/type 'real +0.0)
+-		     (J2SNumber/type type val)))
+-		((-)
+-		 (if (= val 0)
+-		     (J2SNumber/type 'real -0.0)
+-		     (J2SNumber/type type (- val))))
++                 ;; Unary plus on a BigInt is an observable TypeError.
++                 (if (bignum? val) this (J2SNumber/type type val)))
++                ((-)
++                 (cond
++                    ((bignum? val) (J2SNumber/type 'bigint (negbx val)))
++                    ((and (fixnum? val) (=fx val 0)) (J2SNumber/type 'real -0.0))
++                    (else (J2SNumber/type type (if (flonum? val) (negfl val) (- val))))))
+ 		((~)
+ 		 (if (fixnum? val)
+ 		     (let ((~val (bit-nots32 (fixnum->int32 val))))
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1034,6 +1034,13 @@
+ 	    (else (negfx (+fx arity 1))))))
+    
+    (define (call-builtin-extern f args)
++      ;; Number() explicitly accepts BigInt, including one obtained by
++      ;; coercing an object. Keep it distinct from implicit ToNumber.
++      (if (and (context-get ctx :scheme-host) (eq? (builtin-function-id f) 'Number))
++          `(js-host-number ,(j2s-scheme (car args) mode return ctx))
++          (call-builtin-extern-default f args)))
++
++   (define (call-builtin-extern-default f args)
+       (if (eq? (builtin-function-args f) 'any)
+ 	  `(,(builtin-function-scmid f)
+ 	    ,@(map (lambda (arg)

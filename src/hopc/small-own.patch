@@ -1,0 +1,70 @@
+--- a/hopscript/property.scm
++++ b/hopscript/property.scm
+@@ -2308,6 +2308,24 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    js-has-own-property-jsobject ...                                 */
+ ;*---------------------------------------------------------------------*/
++(define-inline (small-own-index::long o::JsObject key)
++   ;; Enumeration returns the actual shape keys. Identity hits need
++   ;; neither string interning nor the shared per-name property cache.
++   ;; All misses, including equal but distinct strings, use normal lookup.
++   (if (and (eq? (object-class o) JsObject) (js-object-mapped? o))
++       (with-access::JsObject o (cmap)
++          (with-access::JsConstructMap cmap (props)
++             (let ((n (vector-length props)))
++                (if (>fx n 8)
++                    -1
++                    (let loop ((i (-fx n 1)))
++                       (cond
++                          ((<fx i 0) -1)
++                          ((and (vector-ref props i)
++                                (eq? (prop-name (vector-ref props i)) key)) i)
++                          (else (loop (-fx i 1)))))))))
++       -1))
++
+ (define (js-has-own-property-jsobject o::JsObject p::obj %this)
+    
+    (define (js-has-own-property/w-cache o p)
+@@ -2350,14 +2368,15 @@
+ 		   (lambda (o)
+ 		      #f)))))))
+ 
+-   (if (js-jsstring? p)
+-       (let ((pname (synchronize-name
+-		       (js-jsstring-toname-unsafe p))))
+-	  (let ((cacher (js-name-pcacher pname)))
+-	     (if cacher
+-		 (js-has-own-property/cache o pname cacher)
+-		 (js-has-own-property/w-cache o pname))))
+-       (js-has-own-property/w-cache o p)))
++   (cond
++      ((not (js-jsstring? p)) (js-has-own-property/w-cache o p))
++      ((>=fx (small-own-index o p) 0) #t)
++      (else
++       (let* ((pname (synchronize-name (js-jsstring-toname-unsafe p)))
++              (cacher (js-name-pcacher pname)))
++          (if cacher
++              (js-has-own-property/cache o pname cacher)
++              (js-has-own-property/w-cache o pname))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    js-has-upto-property ...                                         */
+@@ -2769,11 +2788,13 @@
+    (cond
+       ((js-jsstring? prop)
+        (cond
+-	  ;; MS 22oct2023, I don't understand why it should help
+-	  ;; to check first js-object-hashed? and js-jsstring-index?
+-	  ;; for now, I comment these tests
+-	  ;; ((js-object-hashed? o) (js-get-jsobject-hashed o o prop %this))
+-	  ;; ((js-jsstring-index? prop) (js-get o prop %this))
++          ((let ((i (small-own-index o prop)))
++              (and (>=fx i 0) i))
++           => (lambda (i)
++                 (let ((v (js-object-ref o i)))
++                    (if (isa? v JsPropertyDescriptor)
++                        (js-property-value o o prop v %this)
++                        v))))
+ 	  (else
+ 	   (synchronize-name
+ 	      (let ((pname (js-jsstring-toname-unsafe prop)))

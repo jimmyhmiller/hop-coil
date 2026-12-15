@@ -1,0 +1,22 @@
+--- a/js2scheme/sweep.scm
++++ b/js2scheme/sweep.scm
+@@ -258,13 +258,17 @@
+ ;*    sweep! ::J2SLeBlock ...                                          */
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (sweep! this::J2SLetBlock rems stamp)
+-   (with-access::J2SLetBlock this (decls)
++   (with-access::J2SLetBlock this (decls nodes)
+       (set! decls (filter-map (lambda (d)
+ 				 (let ((n (sweep! d rems stamp)))
+ 				    (unless (isa? n J2SNop)
+ 				       n)))
+ 		     decls))
+-      (call-default-walker)))
++      ;; The declarations, including each initializer, have already been
++      ;; rewritten. Visiting them again through the default walker doubles
++      ;; the work at every level of nested functions.
++      (set! nodes (map! (lambda (n) (sweep! n rems stamp)) nodes))
++      this))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    sweep! ::J2SInit ...                                             */

@@ -1,0 +1,191 @@
+--- a/js2scheme/lexer.scm
++++ b/js2scheme/lexer.scm
+@@ -137,7 +137,9 @@
+ (define j2s-grammar
+    (regular-grammar
+ 	 ;; TODO: are a010 and a013 really correct?
+-	 ((blank_u (or "\xc2\xa0"))
++	 ((blank_u (or "\xc2\xa0" "\xe1\x9a\x80"
++                        (: "\xe2\x80" (in (#a128 #a138) #a175))
++                        "\xe2\x81\x9f" "\xe3\x80\x80" "\xef\xbb\xbf"))
+ 	  (blank (or (in #\Space #\Tab #a010 #a011 #a012 #a013 #\Newline)
+ 		     blank_u))
+ 	  (blank_no_lt (or (in #\Space #\Tab #a011 #a012) blank_u))
+@@ -153,24 +155,38 @@
+ 	  (nonzero_digit (in ("19")))
+ 	  (e2 (or (: "\xe2" (out "\x80")) (: "\xe2\x80" (out "\xa8\xa9"))))
+-	  (id_part_sans (or (in #a127 #a225) (in #a227 #a255) e2))
+-	  (unicode_char (: (in "\xd0\xd1") (or all #\Newline)))
+-	  (alpha+ (or alpha unicode_char))
+-	  (alnum+ (or alnum unicode_char))
+-	  (id_start (or alpha+ #\$ #\_ id_part_sans))
+-	  (id_part (or alnum+ #\$ #\_ id_part_sans))
+-	  (id_start_u (or unicode alpha+ #\$ #\_ id_part_sans))
+-	  (id_part_u (or unicode alnum+ #\$ #\_ id_part_sans))
++          ;; Complete UTF-8 scalars except ECMAScript whitespace and
++          ;; line terminators. Validate ID_Start and ID_Continue after
++          ;; decoding escapes, with the same rules for private names.
++          (tail (in (#a128 #a191)))
++          (utf8
++             (or (: #a194 (in (#a128 #a159) (#a161 #a191)))
++                 (: (in (#a195 #a223)) tail)
++                 (: #a224 (in (#a160 #a191)) tail)
++                 (: #a225 (or (: (in (#a128 #a153) (#a155 #a191)) tail)
++                               (: #a154 (in (#a129 #a191)))))
++                 (: #a226 (or (: #a128 (in (#a139 #a167) (#a170 #a174) (#a176 #a191)))
++                               (: #a129 (in (#a128 #a158) (#a160 #a191)))
++                               (: (in (#a130 #a191)) tail)))
++                 (: #a227 (or (: #a128 (in (#a129 #a191)))
++                               (: (in (#a129 #a191)) tail)))
++                 (: (in (#a228 #a236) #a238) tail tail)
++                 (: #a237 (in (#a128 #a159)) tail)
++                 (: #a239 (or (: (in (#a128 #a186) (#a188 #a191)) tail)
++                               (: #a187 (in (#a128 #a190)))))
++                 (: #a240 (in (#a144 #a191)) tail tail)
++                 (: (in (#a241 #a243)) tail tail tail)
++                 (: #a244 (in (#a128 #a143)) tail tail)))
++          (id_start (or alpha #\$ #\_))
++          (id_part (or alnum #\$ #\_))
++          (id_start_u (or unicode utf8 id_start))
++          (id_part_u (or unicode utf8 id_part))
+ 	  (letter (in ("azAZ") (#a128 #a255)))
+ 	  (kspecial (in "!@$%^&*></-_+\\=?"))
+ 	  (special (or kspecial #\:))
+ 	  (tagid (: (* digit)
+ 		    (or letter digit #\_)
+ 		    (* (or letter digit #\_ #\. #\:))))
+-	  (unicode (: #\\ #\u
+-		      (or (: (in ("0139afAF")) (= 3 (in ("09afAF"))))
+-			  (: "2" (in ("19afAF")) (= 2 (in ("09afAF"))))
+-			  (: "20" (in ("0139afAF")) (in ("09afAF")))
+-			  (: "202" (in ("07afAF"))))))
++          (unicode (: #\\ #\u (or (: #\{ (+ xdigit) #\}) (= 4 xdigit))))
+ 	  (ls "\xe2\x80\xa8")
+ 	  (ps "\xe2\x80\xa9")
+ 	  (line_cont (: #\\ (or "\n" "\r\n" ls ps)))
+@@ -383,42 +399,25 @@
+        (let ((symbol (the-symbol)))
+ 	  (token 'SHARPID symbol (the-length))))
+ 
+-      ((: id_start_u (* id_part_u))
+-       (let ((str (the-string)))
+-	  (cond
+-	     ((unicode-whitespace? str)
+-	      (token 'BADTOKEN str (string-length str)))
+-	     ((no-line-terminator "continue\\u" str)
+-	      (unread-string! (substring str 0 8) (the-port))
+-	      (token 'continue 'continue 9))
+-	     ((no-line-terminator "break\\u" str)
+-	      (unread-string! (substring str 0 5) (the-port))
+-	      (token 'break 'break 5))
+-	     ((no-line-terminator "throw\\u" str)
+-	      (unread-string! (substring str 0 5) (the-port))
+-	      (token 'throw 'throw 5))
+-	     ((no-line-terminator "return\\u" str)
+-	      (unread-string! (substring str 0 7) (the-port))
+-	      (token 'return 'return 7))
+-	     (else
+-	      (let ((estr (j2s-escape-js-string str (the-port))))
+-		 (if (memq (car estr) '(ESTRING OSTRING))
+-		     (let ((symbol (string->symbol (cdr estr))))
+-			(cond
+-			   ((getprop symbol 'reserved)
+-			    (token symbol symbol (the-length)))
+-			   ((and *JS-care-future-reserved*
+-				 (getprop symbol 'future-reserved))
+-			    (token symbol symbol (the-length)))
+-			   ((and (getprop symbol 'hopscript-reserved)
+-				 (string=? lang "hopscript"))
+-			    (token symbol symbol (the-length)))
+-			   ((and (getprop symbol 'typescript-reserved)
+-				 (string=? lang "typescript"))
+-			    (token symbol symbol (the-length)))
+-			   (else
+-			    (token 'ID symbol (the-length)))))
+-		     estr))))))
++      ((or (: #\# id_start_u (* id_part_u)) (: id_start_u (* id_part_u)))
++       (let* ((private (=fx (the-byte-ref 0) 35))
++              (str (if private (the-substring 1 (the-length)) (the-string)))
++              (id (decode-identifier str (the-port))))
++          (cond
++             ((not id) (token 'BADTOKEN str (the-length)))
++             (private (token 'SHARPID (string->symbol (string-append "#" id)) (the-length)))
++             (else
++              (let ((symbol (string->symbol id)))
++                 (cond
++                    ((getprop symbol 'reserved)
++                     (token symbol symbol (the-length)))
++                    ((and *JS-care-future-reserved* (getprop symbol 'future-reserved))
++                     (token symbol symbol (the-length)))
++                    ((and (getprop symbol 'hopscript-reserved) (string=? lang "hopscript"))
++                     (token symbol symbol (the-length)))
++                    ((and (getprop symbol 'typescript-reserved) (string=? lang "typescript"))
++                     (token symbol symbol (the-length)))
++                    (else (token 'ID symbol (the-length)))))))))
+ 
+       ((: "<!--"
+ 	  (* (or (out "-") (: "-" (out "-")) (: "--" (out ">"))))
+@@ -495,41 +494,28 @@
+ 	      (token 'ERROR c 1)))))))
+ 
+ ;*---------------------------------------------------------------------*/
+-;*    no-line-terminator ...                                           */
+-;*    -------------------------------------------------------------    */
+-;*    http://www.ecma-international.org/ecma-262/5.1/#sec-7.3          */
+-;*---------------------------------------------------------------------*/
+-(define (no-line-terminator prefix str)
+-   (and (string-prefix? prefix str)
+-	(let ((offset (string-length prefix)))
+-	   (or (substring-at? str "000A" offset)
+-	       (substring-at? str "000a" offset)
+-	       (substring-at? str "000D" offset)
+-	       (substring-at? str "000d" offset)
+-	       (substring-at? str "2028" offset)
+-	       (substring-at? str "2029" offset)))))
+-
+-;*---------------------------------------------------------------------*/
+-;*    unicode-whitespace? ...                                          */
+-;*    -------------------------------------------------------------    */
+-;*    http://www.ecma-international.org/ecma-262/5.1/#sec-7.2          */
+-;*    http://www.ecma-international.org/ecma-262/5.1/#sec-7.6          */
+-;*---------------------------------------------------------------------*/
+-(define (unicode-whitespace? str)
+-   (let ((len2 (-fx (string-length str) 2)))
+-      (let loop ((r 0))
+-	 (let ((i (string-index str "\\u00" r)))
+-	    (when (and i (<fx i len2))
+-	       (if (or (substring-at? str "\\u0009" i)
+-		       (substring-at? str "\\u000b" i)
+-		       (substring-at? str "\\u000B" i)
+-		       (substring-at? str "\\u000c" i)
+-		       (substring-at? str "\\u000C" i)
+-		       (substring-at? str "\\u0020" i)
+-		       (substring-at? str "\\u00a0" i)
+-		       (substring-at? str "\\u00A0" i))
+-		   #t
+-		   (loop (+fx i 6))))))))
++;*    decode-identifier ...                                            */
++;*---------------------------------------------------------------------*/
++(define *identifier-pattern*
++   (pregexp "(*UTF)^[\\p{ID_Start}_$][\\p{ID_Continue}_$\\x{200C}\\x{200D}]*\\z"))
++
++(define (decode-identifier str port)
++   ;; A surrogate escape cannot be combined with the next escape in
++   ;; an identifier. Each escape must itself denote a Unicode scalar.
++   (define (valid-escapes? i)
++      (let ((slash (string-index str #\\ i)))
++         (or (not slash)
++             (let* ((pos (+fx slash 2))
++                    (braced (char=? (string-ref str pos) #\{))
++                    (end (if braced (string-index str #\} pos) (+fx pos 4)))
++                    (n (string->number (substring str (if braced (+fx pos 1) pos) end) 16)))
++                (and (fixnum? n) (<=fx n #x10ffff) (or (<fx n #xd800) (>fx n #xdfff))
++                     (valid-escapes? end))))))
++   (and (valid-escapes? 0)
++        (let ((decoded (j2s-escape-js-string str port)))
++           (and (memq (car decoded) '(ESTRING OSTRING))
++                (pregexp-match *identifier-pattern* (cdr decoded))
++                (cdr decoded)))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-escape-js-string ...                                         */

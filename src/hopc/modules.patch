@@ -1,0 +1,46 @@
+diff --git a/js2scheme/module.scm b/js2scheme/module.scm
+index 1e075c6..6a08dbe 100644
+--- a/js2scheme/module.scm
++++ b/js2scheme/module.scm
+@@ -145,7 +145,7 @@
+ 		      (set! ipath ip)
+ 		      (env-add! abspath (cons prgm ip) env)
+ 		      (list ip)))
+-		  ((eq? protocol 'missing)
++		  ((memq protocol '(missing host))
+ 		   (let* ((prgm (instantiate::J2SProgram
+ 				   (loc loc)
+ 				   (endloc loc)
+@@ -352,9 +352,17 @@
+ 	 (if (isa? dollarpath J2SUndefined)
+ 	     (map (lambda (name)
+ 		     (with-access::J2SImportName name (id)
+-			(if (eq? id '*)
+-			    (import-namespace name this)
+-			    (import-binding name this))))
++                        (cond
++                           ((eq? id '*) (import-namespace name this))
++                           ((with-access::J2SImportPath ipath (protocol)
++                               (eq? protocol 'host))
++                            (let ((decl (import-namespace name this)))
++                               (with-access::J2SDeclInit decl (val)
++                                  (set! val (J2SHopCall
++                                               (J2SHopRef 'js-host-import)
++                                               val (J2SString (symbol->string id)))))
++                               decl))
++                           (else (import-binding name this)))))
+ 		names)
+ 	     '()))))
+ 
+@@ -530,6 +538,11 @@
+ 	    (raise e))
+ 	 (let ((resolve (config-get args :loader-resolve)))
+ 	    (cond
++               ;; Host builtins are linked by the Scheme executable. They
++               ;; do not have a Hop module or a Hop export-vector index.
++               ((and (config-get args :scheme-host #f)
++                     (or (string-prefix? "node:" name) (core-module? name args)))
++                (cons name 'host))
+ 	       ((core-module? name args)
+ 		(cons name 'core))
+ 	       (resolve

@@ -1,0 +1,11 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1294,6 +1294,8 @@
+ 	     =>
+ 	     (lambda (expr) expr))
+ 	    ((and (Process? self)
++                  ;; The runtime owns the mutable global and its methods.
++                  (not (context-get ctx :scheme-host))
+ 		  (j2s-process-builtin-method fun args this mode return ctx))
+ 	     =>
+ 	     (lambda (expr) expr))

@@ -1,0 +1,16 @@
+--- a/js2scheme/range.scm
++++ b/js2scheme/range.scm
+@@ -2573,10 +2573,9 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    map-types ::J2SDeclInit ...                                      */
+ ;*---------------------------------------------------------------------*/
+-(define-walk-method (map-types this::J2SDeclInit tmap)
+-   (with-access::J2SDeclInit this (val id)
+-      (call-next-method)
+-      (map-types val tmap)))
++;; The inherited J2SDecl method walks children using the actual node
++;; class. That walk includes val. An extra descent here remaps each
++;; nested initializer twice, exponential after generator conversion.
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    map-types ::J2SBinary ...                                        */

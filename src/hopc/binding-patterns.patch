@@ -1,0 +1,379 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -851,9 +851,26 @@
+ 	  'unknown)))
+ 
+    (define (var::pair in-for-init? constrinit constr)
++      (if (and (config-get conf :scheme-host)
++               (memq (peek-token-type) '(LBRACE LBRACKET)))
++          (let* ((loc (token-loc (peek-token)))
++                 (pat (if (eq? (peek-token-type) 'LBRACE)
++                          (object-literal #t)
++                          (array-literal #t #f 'array))))
++             (if (and in-for-init? (not (eq? (peek-token-type) '=)))
++                 (let ((id (gensym '%item)))
++                    (cons (instantiate::J2SDeclInit
++                             (loc loc) (id id) (binder 'let) (val (J2SUndefined)))
++                       (host-bindings pat (J2SUnresolvedRef id) constrinit)))
++                 (begin
++                    (consume-token! '=)
++                    (host-bindings pat (assig-expr in-for-init? #f #f) constrinit))))
++          (regular-var in-for-init? constrinit constr)))
++
++   (define (regular-var::pair in-for-init? constrinit constr)
+       (let ((id (peek-token)))
+ 	 (case (token-type id)
+-	    ((ID)
++	    ((ID let)
+ 	     (let ((tid (consume-any!)))
+ 		(let loop ((ty #f))
+ 		   (if (or (eq? (token-type id) 'ID) (eq? current-mode 'normal))
+@@ -1034,9 +1051,10 @@
+ 		       (lhs lhs)
+ 		       (obj obj)
+ 		       (body body)))
+-		   ((and (isa? (cadr decls) J2SDeclInit)
+-			 (with-access::J2SDeclInit (cadr decls) (val)
+-			    (isa? val J2SDProducer)))
++                   ((and (isa? (cadr decls) J2SDeclInit)
++                         (or (config-get conf :scheme-host)
++                             (with-access::J2SDeclInit (cadr decls) (val)
++                                (isa? val J2SDProducer))))
+ 		    ;; a destructuring for-loop header
+ 		    (let ((tmps (cdr decls)))
+ 		       (set! decls (list (car decls)))
+@@ -1056,6 +1074,18 @@
+ 		   (else
+ 		    (parse-error "Only one declaration allowed"
+ 		       error-token)))))
++            ((and (config-get conf :scheme-host)
++                  (or (isa? lhs J2SArray) (isa? lhs J2SObjInit) (isa? lhs J2SAccess)))
++             (let* ((endloc loc)
++                    (id (gensym '%item))
++                    (decl (instantiate::J2SDeclInit
++                             (loc loc) (binder 'let) (id id) (val (J2SUndefined)))))
++                (instantiate::J2SForIn
++                   (loc loc) (op op) (obj obj)
++                   (lhs (instantiate::J2SVarDecls (loc loc) (decls (list decl))))
++                   (body (J2SBlock
++                            (J2SStmtExpr (J2SAssig lhs (J2SUnresolvedRef id)))
++                            body)))))
+ 	    ((not (isa? lhs J2SUnresolvedRef))
+ 	     (parse-error "Variable reference or declaration required"
+ 		error-token))
+@@ -1536,14 +1566,16 @@
+ 			(loc loc)
+ 			(id (token-value p))
+ 			(binder 'param))))
+-		 ((isa? p J2SAssig)
+-		  (with-access::J2SAssig p (loc lhs rhs)
+-		     (with-access::J2SUnresolvedRef lhs (id)
+-			(instantiate::J2SDeclInit
+-			   (val rhs)
+-			   (loc loc)
+-			   (id id)
+-			   (binder 'param)))))
++                 ((isa? p J2SAssig)
++                  (with-access::J2SAssig p (loc lhs rhs)
++                     (if (or (isa? lhs J2SObjInit) (isa? lhs J2SArray))
++                         (let ((id (string->symbol (format "%~a" idx))))
++                            (instantiate::J2SDeclInitDestructure
++                               (loc loc) (id id) (_scmid id) (binder 'param)
++                               (val rhs) (literal lhs)))
++                         (with-access::J2SUnresolvedRef lhs (id)
++                            (instantiate::J2SDeclInit
++                               (loc loc) (binder 'param) (id id) (val rhs))))))
+ 		 ((isa? p J2SUnresolvedRef)
+ 		  (with-access::J2SUnresolvedRef p (id loc)
+ 		     (instantiate::J2SDecl
+@@ -1583,15 +1615,14 @@
+ 	     (let* ((expr (assig-expr #f #f #f))
+ 		    (endloc (token-loc (peek-token) -1)))
+ 		(with-access::J2SNode expr (loc)
+-		   (fun-body-params-defval-block loc endloc params
+-		      (destructure-fun-params params args
+-			 (instantiate::J2SBlock
++		   (parameter-body loc endloc params args
++                         (instantiate::J2SBlock
+ 			    (loc loc)
+ 			    (endloc endloc)
+ 			    (nodes (list
+ 				      (instantiate::J2SReturn
+ 					 (loc loc)
+-					 (expr expr))))))))))))
++					 (expr expr)))))))))))
+ 
+    (define (arrow-body-params-defval-block params args body)
+       (let loop ((args args))
+@@ -2279,10 +2310,12 @@
+ 		       (hint hint)
+ 		       (optional opt))
+ 		    #f))))
+-	 ((LBRACE)
++	 ((LBRACE LBRACKET)
+ 	  (let* ((id (string->symbol (format "%~a" idx)))
+ 		 (loc (token-loc (peek-token)))
+-		 (lit (object-literal #t)))
++		 (lit (if (eq? (peek-token-type) 'LBRACE)
++                          (object-literal #t)
++                          (array-literal #t #f 'array))))
+ 	     (if (eq? (peek-token-type) '=)
+ 		 ;; a literal with a default value
+ 		 (begin
+@@ -2303,18 +2336,6 @@
+ 			       (_scmid id)
+ 			       (literal lit))))
+ 		    (values arg lit)))))
+-	 ((LBRACKET)
+-	  (let ((id (string->symbol (format "%~a" idx)))
+-		(loc (token-loc (peek-token)))
+-		(lit (array-literal #f #f 'array)))
+-	     (values
+-		(instantiate::J2SDeclDestructure
+-		   (binder 'param)
+-		   (loc loc)
+-		   (id id)
+-		   (_scmid id)
+-		   (literal lit))
+-		lit)))
+ 	 (else
+ 	  (if maybe-expr?
+ 	      (values #f (assig-expr #f #f #f))
+@@ -2437,6 +2458,69 @@
+ 		(nodes (append defvals (list body))))
+ 	     body)))
+ 
++   (define (parameter-body loc endloc params args body)
++      (define (pattern param)
++         (cond
++            ((isa? param J2SDeclRest)
++             (with-access::J2SDeclRest param (%info)
++                (and (isa? %info J2SNode) %info)))
++            ((isa? param J2SDeclDestructure)
++             (with-access::J2SDeclDestructure param (literal) literal))
++            ((isa? param J2SDeclInitDestructure)
++             (with-access::J2SDeclInitDestructure param (literal) literal))
++            (else #f)))
++      (define (binding loc id value ty opt)
++         (instantiate::J2SDeclInit (loc loc) (id id) (binder 'let) (val value)))
++      (define (bindings p)
++         ;; Keep the incoming slot separate from the lexical binding. All
++         ;; parameter names start uninitialized, including a later ordinary
++         ;; parameter for which the caller has already supplied a value.
++         (with-access::J2SDecl p (id loc)
++            (let* ((target (or (pattern p) (J2SUnresolvedRef id)))
++                   (lhs (if (isa? p J2SDeclInit)
++                            (with-access::J2SDeclInit p (val)
++                               (let ((init val))
++                                  (set! val (J2SUndefined))
++                                  (J2SAssig target init)))
++                            target)))
++               (when (isa? p J2SDeclRest)
++                  (with-access::J2SDecl p (%info) (set! %info #f)))
++               (set! id (gensym '%arg))
++               (host-bindings lhs (J2SRef p) binding))))
++      (define (needs-scope? p)
++         (or (pattern p)
++             (and (isa? p J2SDeclInit)
++                  ;; Simple literal defaults can initialize the incoming
++                  ;; slot directly. They cannot observe any binding or
++                  ;; capture a closure from the parameter environment.
++                  (or yield-enabled?
++                      (with-access::J2SDeclInit p (val)
++                         (not (or (isa? val J2SNumber) (isa? val J2SString)
++                                  (isa? val J2SNull) (isa? val J2SBool))))))))
++      (if (and (config-get conf :scheme-host) (any needs-scope? params))
++          (let* ((decls (append-map bindings params))
++                 (steps (list (instantiate::J2SVarDecls
++                                 (loc loc) (decls decls)))))
++             (for-each (lambda (d)
++                          (with-access::J2SDecl d (scope)
++                             (set! scope 'parameter-binding)))
++                decls)
++            ;; Split at the same continuation boundary as a yield. The
++             ;; Scheme host constructs the generator here with the rest
++             ;; of the body as its initial continuation. Parameter code
++             ;; stays in the call frame and cannot suspend.
++             (if (and yield-enabled? (pair? steps))
++                 (J2SBlock* (append steps
++                               (list
++                                  (J2SStmtExpr
++                                     (instantiate::J2SYield
++                                        (loc loc) (generator #f) (await #f)
++                                        (expr (J2SHopCall (J2SHopRef 'js-host-generator-entry)))))
++                                  body)))
++                 (J2SBlock* (append steps (list body)))))
++          (fun-body-params-defval-block loc endloc params
++             (destructure-fun-params params args body))))
++
+    (define (fun-body params::pair-nil args mode::symbol)
+       (let ((cmode current-mode)
+ 	    (cplugins plugins))
+@@ -2454,14 +2538,13 @@
+ 				(loc (token-loc token))
+ 				(endloc (token-loc etoken)))
+ 			    (pop-open-token etoken)
+-			    (fun-body-params-defval-block loc endloc params
+-			       (destructure-fun-params params args
+-				  (instantiate::J2SBlock
++			    (parameter-body loc endloc params args
++                         (instantiate::J2SBlock
+ 				     (loc loc)
+ 				     (endloc endloc)
+-				     (nodes (reverse! rev-ses))))))
++				     (nodes (resource-nodes loc endloc (reverse! rev-ses))))))
+ 			 (let* ((tok (peek-token))
+-				(el (source-element)))
++				(el (resource-statement #t)))
+ 			    (if (and first
+ 				     (or (isa? el J2SString)
+ 					 (and (isa? el J2SStmtExpr)
+@@ -2830,6 +2913,10 @@
+ 		(case (token-type op)
+ 		   ((=)
+ 		    (cond
++                       ((and (config-get conf :scheme-host)
++                             (or (isa? lhs J2SArray) (isa? lhs J2SObjInit)))
++                        (instantiate::J2SAssig
++                           (loc (token-loc op)) (lhs lhs) (rhs rhs)))
+ 		       ((or (isa? lhs J2SArray) (isa? lhs J2SObjInit))
+ 			(let* ((loc (token-loc op))
+ 			       (endloc loc)
+@@ -4322,7 +4409,136 @@
+ 	 ((client-program) (program #t))
+ 	 (else (program #f))))
+ 
+-   (main-parser input-port conf))
++   (let ((tree (main-parser input-port conf)))
++      (if (and (config-get conf :scheme-host) (isa? tree J2SNode))
++          (expand-patterns! tree)
++          tree)))
++
++;; An assignment nested in an array or object can still turn out to be
++;; a default in a binding pattern. Expand only after the enclosing
++;; expression is known. The result of an assignment is the original RHS.
++(define-walk-method (expand-patterns! this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (expand-patterns! this::J2SAssig)
++   (with-access::J2SAssig this (loc lhs rhs)
++      (if (or (isa? lhs J2SArray) (isa? lhs J2SObjInit))
++          (let* ((endloc loc)
++                 (input (instantiate::J2SDeclInit
++                           (binder 'let) (loc loc) (id (gensym '%input)) (val rhs)))
++                 (decls (host-bindings lhs (J2SRef input) #f)))
++             (expand-patterns!
++                (J2SBindExit #f
++                   (J2SBlock
++                      (instantiate::J2SVarDecls (loc loc) (decls (cons input decls)))
++                      (J2SStmtExpr (J2SRef input))))))
++          (call-default-walker))))
++
++;; Emit initialization in source order. Each nested pattern gets its own
++;; producer. Array iterator records stay open across default expressions.
++(define (host-name-class! node key)
++   (cond
++      ((isa? node J2SParen)
++       (with-access::J2SParen node (expr) (host-name-class! expr key)))
++      ((isa? node J2SClass)
++       (with-access::J2SClass node (name inferred-name)
++          (and (not (symbol? name)) (begin (set! inferred-name key) #t))))
++      (else #f)))
++
++(define (host-anonymous? node)
++   (cond
++      ((isa? node J2SParen)
++       (with-access::J2SParen node (expr) (host-anonymous? expr)))
++      ((isa? node J2SArrow) #t)
++      ((isa? node J2SFun)
++       (with-access::J2SFun node (name)
++          (string-prefix? "fun@" (symbol->string name))))
++      ((isa? node J2SClass)
++       (with-access::J2SClass node (name) (not (symbol? name))))
++      (else #f)))
++
++(define (host-bindings pattern source make-binding)
++   (define decls '())
++   (define (emit decl)
++      (set! decls (cons decl decls))
++      decl)
++
++   (define (save loc name expr)
++      (emit (instantiate::J2SDeclInit
++               (binder 'let) (loc loc) (id (gensym name)) (val expr))))
++
++   (define (array-pattern node value)
++      (with-access::J2SArray node (loc exprs)
++         (let ((iter (save loc '%cursor
++                        (J2SHopCall (J2SHopRef 'js-host-pattern-open) value))))
++            (for-each (lambda (el)
++                         (cond
++                            ((isa? el J2SArrayAbsent)
++                             (save loc '%elision
++                                (J2SHopCall (J2SHopRef 'js-host-pattern-skip) (J2SRef iter))))
++                            ((isa? el J2SSpread)
++                             (with-access::J2SSpread el (expr)
++                                (bind expr
++                                   (J2SHopCall (J2SHopRef 'js-host-pattern-rest) (J2SRef iter)))))
++                            (else
++                             (bind el
++                                (J2SHopCall (J2SHopRef 'js-host-pattern-next) (J2SRef iter))))))
++               exprs)
++            (save loc '%close (J2SHopCall (J2SHopRef 'js-host-pattern-close) (J2SRef iter))))))
++
++   (define (object-pattern node value)
++      (with-access::J2SObjInit node (loc inits)
++         (let ((source (save loc '%source
++                          (J2SHopCall (J2SHopRef 'js-host-require-object) value)))
++               (keys '()))
++            (for-each (lambda (init)
++                         (with-access::J2SDataPropertyInit init (loc name val)
++                            (if (isa? val J2SSpread)
++                                (with-access::J2SSpread val (expr)
++                                   (bind expr (J2SHopCall* (J2SHopRef 'js-host-object-rest)
++                                                 (cons (J2SRef source) (reverse! keys)))))
++                                (let ((key (if (isa? name J2SString)
++                                               name
++                                               (J2SRef (save loc '%key
++                                                          (J2SHopCall (J2SHopRef 'js-host-pattern-key) name))))))
++                                   (set! keys (cons key keys))
++                                   (bind val (J2SAccess (J2SRef source) key))))))
++               inits))))
++
++   (define (default-value loc lhs value rhs)
++      (destructure-or loc value
++         (if (and (isa? lhs J2SUnresolvedRef) (host-anonymous? rhs))
++             (with-access::J2SUnresolvedRef lhs (id)
++                (if (host-name-class! rhs (symbol->string id))
++                    rhs
++                    (J2SHopCall (J2SHopRef 'js-host-infer-name)
++                       (J2SString (symbol->string id)) rhs)))
++             rhs)))
++
++   (define (bind node value)
++      (with-access::J2SNode node (loc)
++         (cond
++            ((isa? node J2SUnresolvedRef)
++             (with-access::J2SUnresolvedRef node (id)
++                (if (procedure? make-binding)
++                    (emit (make-binding loc id value 'unknown #f))
++                    (save loc '%set (J2SAssig node value)))))
++            ((isa? node J2SAssig)
++             (with-access::J2SAssig node (lhs rhs)
++                (bind lhs (default-value loc lhs value rhs))))
++            ((isa? node J2SBinary)
++             (with-access::J2SBinary node (op lhs rhs)
++                (unless (eq? op 'OR*) (parse-node-error "Invalid pattern default" node))
++                (bind lhs (default-value loc lhs value rhs))))
++            ((isa? node J2SParen)
++             (with-access::J2SParen node (expr) (bind expr value)))
++            ((isa? node J2SArray) (array-pattern node value))
++            ((isa? node J2SObjInit) (object-pattern node value))
++            ((and (not make-binding) (isa? node J2SAccess))
++             (save loc '%set (J2SAssig node value)))
++            (else (parse-node-error "Invalid binding pattern" node)))))
++   (bind pattern source)
++   (reverse! decls))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    j2s-tag->expr ...                                                */

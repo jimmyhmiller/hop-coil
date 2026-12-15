@@ -1,0 +1,89 @@
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -229,7 +229,11 @@
+ 		   ((lazy)
+ 		    `(js-function-arity ,req ,opt 'arguments-lazy))
+ 		   (else
+-		    `(js-function-arity ,req ,opt 'arguments)))))
++                    (if (and (context-get ctx :scheme-host)
++                             (with-access::J2SFun this (mode) (eq? mode 'normal))
++                             (with-access::J2SDeclArguments argumentsp (mode) (eq? mode 'normal)))
++                        `(js-function-arity ,req ,opt 'arguments-object)
++                        `(js-function-arity ,req ,opt 'arguments))))))
+ 	    ((eq? vararg 'rest)
+ 	     (with-access::J2SDeclRest (car (last-pair params)) (alloc-policy)
+ 		(case alloc-policy
+@@ -517,12 +521,32 @@
+ 			    (with-access::J2SDeclArguments argumentsp (argid)
+ 			       argid)
+ 			    (gensym 'arguments))))
+-	       (lambda-or-labels rtype idgen
+-		  (type-this idthis thisp)
+-		  (unless (isa? fun J2SArrow) id)
+-		  (list rest)
+-		  (jsfun-sloppy-vararg-body fun body id rest ctx)
+-		  loc)))))
++	       (if (context-get ctx :scheme-host)
++                   ;; The worker binding itself is the JS function. Its
++                   ;; lexical self survives rebinding, recursion and escape
++                   ;; of the arguments object. Always accept a receiver.
++                   (with-access::J2SFun fun (name new-target ismethodof generator host-async)
++                      (let ((arity (j2s-function-arity fun ctx))
++                            (alloc (cond
++                                      ((or generator host-async (eq? ismethodof '__proto__)
++                                           (eq? new-target 'not-a-ctor))
++                                       'js-not-a-constructor-alloc)
++                                      ((memq new-target '(global argument))
++                                       'js-object-alloc/new-target)
++                                      (else 'js-object-alloc-lazy))))
++                         `(letrec* ((,id (js-make-function %this
++                                          (lambda (,(or (type-this idthis thisp) (gensym '%receiver)) ,rest)
++                                             ,(jsfun-sloppy-vararg-body fun body id rest ctx))
++                                          (js-function-arity ,(cadr arity) ,(caddr arity) 'arguments)
++                                          ,(j2s-function-info fun name loc ctx)
++                                          :alloc ,alloc)))
++                             ,id)))
++                   (lambda-or-labels rtype idgen
++                      (type-this idthis thisp)
++                      (unless (isa? fun J2SArrow) id)
++                      (list rest)
++                      (jsfun-sloppy-vararg-body fun body id rest ctx)
++                      loc))))))
+    
+    (define (strict-vararg-lambda fun id body)
+       ;; strict mode: arguments is initialized on entrance
+@@ -1140,9 +1164,11 @@
+ 			    ,(loop (cdr params) (+fx i 1))))))
+ 	     (js-bind! %this ,(j2s-arguments-object-id)
+ 		,(& "callee" (context-program ctx))
+-		:value (js-make-function %this ,id
+-			  0
+-			  (js-function-info :name ,(symbol->string id) :len 0))
++		:value ,(if (context-get ctx :scheme-host)
++                            id
++                            `(js-make-function %this ,id
++                                0
++                                (js-function-info :name ,(symbol->string id) :len 0)))
+ 		:enumerable #f)
+ 	     ,body)))
+    
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1512,9 +1512,14 @@
+ 			  (vector ,@(j2s-scheme args mode return ctx))
+ 			  (lambda (,v)
+ 			     (,f ,@%gen ,@self ,v)))))
+-		  (else
+-		   `(,f ,@%gen ,@self
+-		       (vector ,@(j2s-scheme args mode return ctx)))))))))
++                  (else
++                   (if (and (context-get ctx :scheme-host)
++                            (equal? (cadddr (j2s-function-arity fun ctx))
++                               '(quote arguments-object)))
++                       `(js-host-arguments-call ,f ,(if idthis (car self) '(js-undefined))
++                           ,@(j2s-scheme args mode return ctx))
++                       `(,f ,@%gen ,@self
++                           (vector ,@(j2s-scheme args mode return ctx))))))))))
+    
+    (define (call-rest-function fun::J2SFun thisargs::pair-nil f %gen args)
+       ;; call a function that accepts a rest argument

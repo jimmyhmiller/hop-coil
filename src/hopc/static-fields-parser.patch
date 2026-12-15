@@ -1,0 +1,125 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -2661,23 +2661,69 @@
+ 		      rev-ses)))))))
+ 
+    (define (class-element cname super?)
+-      (cond
+-	 ((peek-token-id? 'static)
+-	  (let ((tok (consume-token! 'ID)))
+-	     (cond
+-		((peek-token-id? 'async)
+-		 (consume-token! 'ID)
+-		 (class-method #t #t cname super?))
+-		((eq? (peek-token-type) 'LPAREN)
+-		 (token-push-back! tok)
+-		 (class-method #f #f cname super?))
+-		(else
+-		 (class-method #f #t cname super?)))))
+-	 ((peek-token-id? 'async)
+-	  (consume-token! 'ID)
+-	  (class-method #t #f cname super?))
+-	 (else
+-	  (class-method #f #f cname super?))))
++      (define host? (config-get conf :scheme-host))
++      (define (member static?)
++         (if (peek-token-id? 'async)
++             (let ((tok (consume-token! 'ID)))
++                (if (and host? (or (memq (peek-token-type) '(LPAREN = SEMICOLON RBRACE))
++                                   (at-new-line-token?)))
++                    (begin (token-push-back! tok)
++                           (class-method #f static? cname super?))
++                    (class-method #t static? cname super?)))
++             (class-method #f static? cname super?)))
++      (if (peek-token-id? 'static)
++          (let ((tok (consume-token! 'ID)))
++             (cond
++                ((and host? (eq? (peek-token-type) 'LBRACE))
++                 (let* ((loc (token-loc tok))
++                        (body (function-context #f #f (lambda () (fun-body '() '() 'strict)))))
++                    (class-initializer loc #t super? (J2SUndefined) body 'block)))
++                ((or (eq? (peek-token-type) 'LPAREN)
++                     (and host? (memq (peek-token-type) '(= SEMICOLON RBRACE))))
++                 (token-push-back! tok)
++                 (class-method #f #f cname super?))
++                (else (member #t))))
++          (member #f)))
++
++   ;; The body has its own strict scope and receiver. Keep it as a
++   ;; function through resolution and analyze it like an ordinary method.
++   (define (class-initializer loc static? super? name body kind)
++      (let ((fun (instantiate::J2SFun
++                    (loc loc) (src fun-src) (mode 'strict)
++                    (thisp (new-decl-this loc))
++                    (name (loc->funname "initializer" loc))
++                    (new-target 'not-a-ctor)
++                    (params '()) (body body) (ismethodof super?))))
++         (instantiate::J2SClassElement
++            (loc loc) (static static?) (initializer kind)
++            (prop (instantiate::J2SDataPropertyInit
++                     (loc loc) (name name) (val fun))))))
++
++   (define (class-field loc static? super? name)
++      (let* ((init (if (eq? (peek-token-type) '=)
++                       (begin
++                          (consume-any!)
++                          (function-context #f #f (lambda () (assig-expr #f #f #f))))
++                       (J2SUndefined)))
++             (endloc (token-loc (peek-token)))
++             (key (if (token? name) (J2SString (symbol->string (token-value name))) name))
++             (label (if (isa? key J2SString)
++                        (with-access::J2SString key (val) val)
++                        (gensym '%class-key)))
++             (named (host-name-class! init label))
++             (kind (cond
++                      ((isa? init J2SUndefined) 'empty)
++                      ((and (not named) (host-anonymous? init)) 'named-field)
++                      (else 'field)))
++             (el (class-initializer loc static? super? key
++                    (J2SBlock (J2SReturn #t init)) kind)))
++         ;; The name is visible to static initialization of the new class.
++         ;; A computed field's name is shared across all instances.
++         (when (and named (symbol? label))
++            (with-access::J2SClassElement el (prop)
++               (with-access::J2SPropertyInit prop (computed-key)
++                  (set! computed-key label))))
++         el))
+ 
+    (define (method-name name cname loc)
+       (let* ((met (if (isa? name J2SString)
+@@ -2698,12 +2744,24 @@
+ 	  'not-a-ctor))
+    
+    (define (class-method async? static? cname super?)
++      (let ((el (read-class-method async? static? cname super?)))
++         (with-access::J2SClassElement el (prop)
++            (with-access::J2SPropertyInit prop (name computed-key)
++               (when (and (config-get conf :scheme-host) (not computed-key) (isa? name J2SParen))
++                  (set! computed-key (gensym '%class-key)))))
++         el))
++
++   (define (read-class-method async? static? cname super?)
+       (let* ((loc (token-loc (peek-token)))
+ 	     (gen (when (eq? (peek-token-type) '*)
+ 		     (consume-any!) '*))
+ 	     (name-or-get (property-name #f #t))
+ 	     (ty (opt-type)))
+ 	 (cond
++            ((and (config-get conf :scheme-host)
++                  (or (memq (peek-token-type) '(= SEMICOLON RBRACE))
++                      (and (not (eq? (peek-token-type) 'LPAREN)) (at-new-line-token?))))
++             (class-field loc static? super? name-or-get))
+ 	    ((isa? name-or-get J2SNode)
+ 	     (case (peek-token-type)
+ 		((=)
+@@ -3920,7 +3978,9 @@
+ 	  (let* ((token (push-open-token (consume-token! 'LBRACKET)))
+ 		 (expr (expression #f #f)))
+ 	     (pop-open-token (consume-token! 'RBRACKET))
+-	     expr))
++             (if (and inclass? (config-get conf :scheme-host))
++                 (let ((loc (token-loc token))) (J2SParen expr))
++                 expr)))
+ 	 ((DOTS)
+ 	  (if destructuring?
+ 	      (consume-any!)

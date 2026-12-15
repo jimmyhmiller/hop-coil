@@ -1,0 +1,67 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -576,7 +576,7 @@
+ 	  (record-declaration))
+ 	 ((RESERVED)
+ 	  (case (peek-token-value)
+-	     ((import) (import (consume-any!)))
++	     ((import) (source-import))
+ 	     ((export) (export (consume-any!)))
+ 	     (else (statement))))
+ 	 ((type)
+@@ -2172,6 +2172,17 @@
+ 	 (else
+ 	  (parse-token-error "Illegal import path" (consume-any!)))))
+    
++   (define (source-import)
++      (let ((token (consume-any!)))
++         ;; At statement position import(...) and import.meta still
++         ;; participate in a complete expression, including property calls.
++         (if (and (config-get conf :scheme-host)
++                  (memq (peek-token-type) '(LPAREN DOT)))
++             (begin
++                (token-push-back! token)
++                (expression-statement))
++             (import token))))
++
+    (define (import token)
+       (set! es-module #t)
+       (let loop ((first #t)
+@@ -3682,7 +3693,7 @@
+ 		   (loop (cons (class-declaration) rev-stats)))
+ 		  ((RESERVED)
+ 		   (let ((stmt (case (peek-token-value)
+-				  ((import) (import (consume-any!)))
++				  ((import) (source-import))
+ 				  ((export) (export (consume-any!)))
+ 				  (else (statement)))))
+ 		      (loop (cons stmt rev-stats))))
+@@ -3768,11 +3779,23 @@
+ 	  (case (peek-token-type)
+ 	     ((LPAREN)
+ 	      (consume-any!)
+-	      (let ((path (expression #f #f)))
+-		 (consume-token! 'RPAREN)
+-		 (instantiate::J2SImportDynamic
+-		    (loc (token-loc token))
+-		    (path path))))
++              (if (config-get conf :scheme-host)
++                  ;; GetValue of both operands may throw synchronously.
++                  ;; ToString of the specifier belongs to the promise.
++                  (let* ((loc (token-loc token))
++                         (spec (assig-expr #f #f #f))
++                         (options (if (and (eq? (peek-token-type) 'COMMA)
++                                           (begin (consume-any!) (not (eq? (peek-token-type) 'RPAREN))))
++                                      (assig-expr #f #f #f)
++                                      (J2SUndefined))))
++                     (when (eq? (peek-token-type) 'COMMA) (consume-any!))
++                     (consume-token! 'RPAREN)
++                     (J2SHopCall (J2SHopRef 'js-host-dynamic-import) spec options))
++                  (let ((path (expression #f #f)))
++                     (consume-token! 'RPAREN)
++                     (instantiate::J2SImportDynamic
++                        (loc (token-loc token))
++                        (path path)))))
+ 	     ((DOT)
+ 	      (consume-any!)
+ 	      (let ((loc (token-loc token))

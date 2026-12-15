@@ -1,0 +1,76 @@
+diff --git a/js2scheme/scheme-json.scm b/js2scheme/scheme-json.scm
+index a59c09d..d1077be 100644
+--- a/js2scheme/scheme-json.scm
++++ b/js2scheme/scheme-json.scm
+@@ -14,7 +14,7 @@
+ ;*---------------------------------------------------------------------*/
+ (module __js2scheme_scheme-json
+ 
+-   (include "ast.sch")
++   (include "ast.sch" "context.sch")
+    
+    (import __js2scheme_ast
+ 	   __js2scheme_dump
+@@ -40,6 +40,10 @@
+       (when (isa? field J2SString)
+ 	 (with-access::J2SString field (val)
+ 	    (cond
++               ((and (string=? val "stringify") (context-get conf :scheme-host))
++                ;; A replacement method observes the actual argument count.
++                `(js-host-stringify ,(j2s-scheme obj mode return conf)
++                    ,@(map (lambda (a) (j2s-scheme a mode return conf)) args)))
+ 	       ((string=? val "stringify")
+ 		(case (length args)
+ 		   ((1)
+diff --git a/js2scheme/scheme-object.scm b/js2scheme/scheme-object.scm
+index 47d22fc..c4f9391 100644
+--- a/js2scheme/scheme-object.scm
++++ b/js2scheme/scheme-object.scm
+@@ -14,7 +14,7 @@
+ ;*---------------------------------------------------------------------*/
+ (module __js2scheme_scheme-object
+ 
+-   (include "ast.sch")
++   (include "ast.sch" "context.sch")
+    
+    (import __js2scheme_ast
+ 	   __js2scheme_dump
+@@ -46,13 +46,24 @@
+       (when (isa? field J2SString)
+ 	 (with-access::J2SString field (val)
+ 	    (cond
+-	       ((string=? val "getOwnPropertyDescriptor")
++	       ((and (string=? val "getOwnPropertyDescriptor")
++                     (context-get conf :scheme-host))
++                ;; Preserve the constructor and evaluate the current method
++                ;; before the arguments, including a key with side effects.
++                `(js-host-descriptor ,(j2s-scheme obj mode return conf)
++                    ,@(map (lambda (a) (j2s-scheme a mode return conf)) args)))
++               ((string=? val "getOwnPropertyDescriptor")
+ 		(when (=fx (length args) 2)
+ 		   (cast-object
+ 		      `(js-get-own-property-descriptor
+ 			  ,(j2s-scheme (car args) mode return conf)
+ 			  ,(j2s-scheme (cadr args) mode return conf)
+ 			  %this))))
++               ((and (string=? val "keys") (context-get conf :scheme-host))
++                ;; Preserve the receiver for the call site's method guard.
++                (when (=fx (length args) 1)
++                   `(js-host-keys ,(j2s-scheme obj mode return conf)
++                       ,(j2s-scheme (car args) mode return conf))))
+ 	       ((string=? val "keys")
+ 		(when (=fx (length args) 1)
+ 		   `(js-ownkeys ,(j2s-scheme (car args) mode return conf)
+@@ -64,6 +75,9 @@
+ ;*    j2s-object-isfrozen ...                                          */
+ ;*---------------------------------------------------------------------*/
+ (define (j2s-object-isfrozen obj args mode return ctx)
+-   `(js-object-isfrozen
+-       ,@(map (lambda (a) (j2s-scheme a mode return ctx)) args)
+-       %this))
++   (if (context-get ctx :scheme-host)
++       `(js-host-isfrozen ,(j2s-scheme obj mode return ctx)
++           ,@(map (lambda (a) (j2s-scheme a mode return ctx)) args))
++       `(js-object-isfrozen
++           ,@(map (lambda (a) (j2s-scheme a mode return ctx)) args)
++           %this)))

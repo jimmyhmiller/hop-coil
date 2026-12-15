@@ -1,0 +1,510 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -27,6 +27,9 @@
+ 	   __js2scheme_compile
+ 	   __js2scheme_stage
+ 	   __js2scheme_lexer
++           __js2scheme_parser
++           __js2scheme_syntax
++           __js2scheme_loopexit
+ 	   __js2scheme_classutils)
+ 
+    (export j2s-symbol-stage))
+@@ -1571,6 +1574,456 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SCall ...                                           */
+ ;*---------------------------------------------------------------------*/
++;; Indirect eval sees the global environment, including lexical script
++;; bindings. Collect candidate strings without executing the callee.
++;; The registry is consulted only by the actual eval builtin.
++;; This is candidate discovery, not constant propagation. Even a literal
++;; initializer can be reassigned or shadowed. The call must evaluate and
++;; compare its input before entering the corresponding lexical closure.
++(define (script-text expr inputs aliases)
++   (define fuel 128)
++   (define (join xs)
++      (let loop ((xs xs) (acc ""))
++         (if (null? xs)
++             acc
++             (let ((part (read-text (car xs))))
++                (and (string? part)
++                     (<= (+ (string-length part) (string-length acc)) 1048576)
++                     (loop (cdr xs) (string-append acc part)))))))
++   (define (read-text x)
++      (set! fuel (-fx fuel 1))
++      (cond
++         ((<fx fuel 0) #f)
++         ((isa? x J2SString) (with-access::J2SString x (val) val))
++         ((isa? x J2SParen) (with-access::J2SParen x (expr) (read-text expr)))
++         ((isa? x J2STemplate) (with-access::J2STemplate x (exprs) (join exprs)))
++         ((isa? x J2SBinary)
++          (with-access::J2SBinary x (op lhs rhs)
++             (and (eq? op '+) (join (list lhs rhs)))))
++         ((and inputs (isa? x J2SRef))
++          (with-access::J2SRef x (decl)
++             (let ((init (hashtable-get inputs decl)))
++                (cond
++                   (init (read-text init))
++                   ((isa? decl J2SDeclInit)
++                    (with-access::J2SDeclInit decl (val) (read-text val)))
++                   (else #f)))))
++         ((and aliases (isa? x J2SUnresolvedRef))
++          (with-access::J2SUnresolvedRef x (id)
++             (let ((init (assq id aliases)))
++                (and init (read-text (cdr init))))))
++         (else #f)))
++   (read-text expr))
++
++(define-walk-method (eval-candidates* this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (eval-candidates* this::J2SCall)
++   (with-access::J2SCall this (args)
++      (let ((other (call-default-walker)))
++         (if (pair? args)
++             (cons this other)
++             other))))
++
++(define-walk-method (eval-candidates* this::J2SDeclInit)
++   (with-access::J2SDeclInit this (id val)
++      (cons (cons id val) (call-default-walker))))
++
++(define-walk-method (eval-candidates* this::J2SAssig)
++   (with-access::J2SAssig this (lhs rhs)
++      (let ((other (call-default-walker)))
++         (if (isa? lhs J2SUnresolvedRef)
++             (with-access::J2SUnresolvedRef lhs (id)
++                (cons (cons id rhs) other))
++             other))))
++
++(define (indirect-sources nodes)
++   (define candidates (append-map eval-candidates* nodes))
++   (define names '(eval))
++   (define aliases (filter pair? candidates))
++   (define sources '())
++   (define (target? value)
++      (cond
++         ((isa? value J2SUnresolvedRef)
++          (with-access::J2SUnresolvedRef value (id) (memq id names)))
++         ((isa? value J2SParen)
++          (with-access::J2SParen value (expr) (target? expr)))
++         ((isa? value J2SSequence)
++          (with-access::J2SSequence value (exprs) (target? (car (last-pair exprs)))))
++         ((isa? value J2SAccess)
++          (with-access::J2SAccess value (field)
++             (and (isa? field J2SString)
++                  (with-access::J2SString field (val)
++                     (or (string=? val "eval") (string=? val "evalScript"))))))
++         (else #f)))
++   (define (note! id)
++      (unless (memq id names) (set! names (cons id names))))
++   (define (callee x)
++      (cond
++         ((isa? x J2SParen) (with-access::J2SParen x (expr) (callee expr)))
++         ((isa? x J2SUnresolvedRef)
++          (with-access::J2SUnresolvedRef x (id)
++             (let ((binding (assq id aliases)))
++                (and binding (cdr binding)))))
++         (else x)))
++   (define (follow! n)
++      (cond
++         ((pair? n)
++          (when (target? (cdr n)) (note! (car n))))
++         ((isa? n J2SCall)
++          ;; Passing eval as a callback makes calls through the
++          ;; corresponding parameter indirect, including forwarded calls.
++          (with-access::J2SCall n (fun args)
++             (when (any target? args)
++                (let ((fn (callee fun)))
++                   (when (isa? fn J2SFun)
++                      (with-access::J2SFun fn (params)
++                         (let loop ((xs args) (ps params))
++                            (when (and (pair? ps) (pair? xs))
++                               (when (and (target? (car xs)) (isa? (car ps) J2SDecl))
++                                  (with-access::J2SDecl (car ps) (id) (note! id)))
++                               (loop (cdr xs) (cdr ps))))))))))))
++   (let loop ((last names))
++      (for-each follow! candidates)
++      (unless (eq? last names) (loop names)))
++   (for-each (lambda (n)
++                (when (isa? n J2SCall)
++                   (with-access::J2SCall n (fun args loc)
++                      (when (and (target? fun)
++                                 (not (and (isa? fun J2SUnresolvedRef)
++                                           (with-access::J2SUnresolvedRef fun (id)
++                                              (eq? id 'eval)))))
++                         (let ((val (script-text (car args) #f aliases)))
++                            (when (and (string? val) (not (assoc val sources)))
++                               (set! sources (cons (cons val loc) sources))))))))
++      candidates)
++   sources)
++
++(define (indirect-registrations entries env genv conf)
++   (define (registration entry)
++      (let* ((source (car entry))
++             (loc (cdr entry))
++             (endloc loc)
++             (packet (literal-eval-body source env 'normal '() conf))
++             (worker (if (isa? packet J2SCall)
++                         (instantiate::J2SArrow
++                            (loc loc) (idthis '%) (name '||) (mode 'normal)
++                            (body (J2SBlock
++                                     (J2SReturn #t
++                                        (J2SHopCall (J2SHopRef 'js-host-eval-script)
++                                           (resolve-eval! packet env 'normal '() '() genv 'plain conf))))))
++                         (J2SBool #f))))
++         (J2SStmtExpr
++            (J2SHopCall (J2SHopRef 'js-host-indirect-source)
++               (J2SString source) worker))))
++   ;; Compiling a source may discover further indirect evals.
++   ;; Each distinct source gets one worker bound in the script scope.
++   (let loop ((seen '()) (result '()))
++      (if (null? (cell-ref entries))
++          (reverse result)
++          (let ((entry (car (cell-ref entries))))
++             (cell-set! entries (cdr (cell-ref entries)))
++             (if (member (car entry) seen)
++                 (loop seen result)
++                 (loop (cons (car entry) seen)
++                    (cons (registration entry) result)))))))
++
++;; Only a live direct eval may instantiate new variable bindings. Keep
++;; the statically known declarations in their original slots. If a
++;; sloppy eval can add names, allocate a private null-prototype record
++;; per invocation and guard references that would otherwise pass it.
++;; The record is captured by closures, even ones created before eval.
++(define (eval-frame outer locals)
++   (vector outer locals #f '()))
++
++(define (eval-variable! frame id)
++   (unless (vector-ref frame 2)
++      (vector-set! frame 2 (gensym '%evalEnv)))
++   (unless (memq id (vector-ref frame 3))
++      (vector-set! frame 3 (cons id (vector-ref frame 3)))))
++
++(define-walk-method (eval-refs! this::J2SNode frame)
++   (call-default-walker))
++
++(define-walk-method (eval-refs! this::J2SUnresolvedRef frame)
++   (with-access::J2SUnresolvedRef this (loc id)
++      (if (or (memq '%dynamic (vector-ref frame 3)) (memq id (vector-ref frame 3)))
++          (instantiate::J2SWithRef
++             (loc loc) (id id) (withs (list (vector-ref frame 2))) (expr this))
++          this)))
++
++(define-walk-method (eval-refs! this::J2SRef frame)
++   (with-access::J2SRef this (loc decl)
++      (with-access::J2SDecl decl (id)
++         (if (and (or (memq '%dynamic (vector-ref frame 3))
++                      (memq id (vector-ref frame 3)))
++                  (memq decl (vector-ref frame 0)))
++             (instantiate::J2SWithRef
++                (loc loc) (id id) (withs (list (vector-ref frame 2))) (expr this))
++             this))))
++
++(define (wrap-eval-frame frame body)
++   (if (vector-ref frame 2)
++       (with-access::J2SNode body (loc)
++          (let ((endloc (node-endloc body)))
++             (J2SBlock
++                (instantiate::J2SWith
++                   (loc loc) (id (vector-ref frame 2))
++                   (obj (J2SHopCall (J2SHopRef 'js-host-null-object)))
++                   (block (eval-refs! body frame))))))
++       body))
++
++;; ContainsArguments looks through arrows and computed names, but not
++;; through a nested ordinary function. Check before resolving an invalid
++;; body, so it cannot introduce an arguments parameter on an initializer.
++(define-walk-method (field-arguments* this::J2SNode)
++   (call-default-walker))
++(define-walk-method (field-arguments* this::J2SFun)
++   (if (isa? this J2SArrow) (call-default-walker) '()))
++(define-walk-method (field-arguments* this::J2SUnresolvedRef)
++   (with-access::J2SUnresolvedRef this (id)
++      (if (eq? id 'arguments) (list this) '())))
++
++;; Parse a literal direct eval while the call's actual lexical environment
++;; is still available. Resolve a private arrow in that environment so Hop
++;; captures the right bindings before copy propagation and inlining.
++(define (literal-eval-body source env mode wenvs conf)
++   (define (parse)
++      (with-handler
++         (lambda (e)
++            ;; Syntax errors belong to the execution of eval. The source
++            ;; registry will report them if the builtin is actually called.
++            (if (isa? e &io-parse-error) #f (raise e)))
++         (call-with-input-string source
++            (lambda (ip)
++               ;; This AST enters the pipeline during name resolution.
++               ;; Bind all break and continue targets before that stage.
++               (let* ((opts (cons* :parser (if (eq? mode 'normal) 'eval 'eval-strict)
++                               :scheme-module #f :fun-src #f conf))
++                      (tree (j2s-parser ip opts)))
++                  (j2s-loopexit (j2s-syntax tree opts) opts))))))
++   (let ((program (parse)))
++      (when (isa? program J2SProgram)
++         (with-access::J2SProgram program (loc endloc nodes (scope mode))
++            (let ((pending (config-get conf :scheme-eval-sources)))
++               (when pending
++                  (cell-set! pending (append (indirect-sources nodes) (cell-ref pending)))))
++            (bind-exit (unsupported)
++               (let ((names '()) (functions '()) (hoisted '())
++                     (frame (config-get conf :scheme-eval-frame))
++                     (temp (gensym '%evalresult)))
++                  ;; A conflicting var only throws when the builtin
++                  ;; actually runs, after all argument evaluations.
++                  (define (conflict)
++                     (unsupported
++                        (J2SHopCall (J2SHopRef 'js-host-eval-body) (J2SBool #f))))
++                  (define (initialize d)
++                     (with-access::J2SDecl d (loc id)
++                        (let* ((old (find-decl id env))
++                               (new? (or (not frame)
++                                         (not old) (memq old (vector-ref frame 0)))))
++                           (cond
++                              ((and frame (not new?))
++                               ;; A parameter list with expressions has
++                               ;; its own lexical Environment Record.
++                               (unless (memq old (vector-ref frame 1))
++                                  (conflict)))
++                              ((and (not frame) old (j2s-let? old)) (conflict))
++                              (else
++                               (when frame (eval-variable! frame id))
++                               (if (isa? d J2SDeclFun)
++                                   (unless (memq id functions)
++                                      (set! functions (cons id functions)))
++                                   (unless (memq id names) (set! names (cons id names)))))))
++                        (if (isa? d J2SDeclInit)
++                            (with-access::J2SDeclInit d (val)
++                               (J2SStmtExpr (J2SAssig (J2SUnresolvedRef id) val)))
++                            (J2SNop))))
++                  ;; Thread the script completion through statement lists.
++                  ;; Blocks, labels and declarations preserve an earlier
++                  ;; value. Branches, loops and try supply undefined for
++                  ;; an empty completion. Never rewrite nested functions.
++                  (define (binding id expr)
++                     (instantiate::J2SVarDecls
++                        (loc loc)
++                        (decls (list (instantiate::J2SDeclInit
++                                       (loc loc) (id id) (binder 'let) (val expr))))))
++                  (define (save expr)
++                     (J2SStmtExpr (J2SAssig (J2SUnresolvedRef temp) expr)))
++                  (define (reset)
++                     (save (J2SUndefined)))
++                  (define (declarations n)
++                     (with-access::J2SVarDecls n (decls loc)
++                        (if (or (not (eq? scope 'normal)) (null? decls)
++                                (j2s-let? (car decls)))
++                            n
++                            (J2SSeq* (map initialize decls)))))
++                  (define (try-statement n)
++                     (with-access::J2STry n (body catch finally %info)
++                        (statement body)
++                        ;; The implicit finally of a using scope is part
++                        ;; of BlockEvaluation and has no completion value.
++                        (unless (eq? %info 'resource-cleanup)
++                           (when (isa? catch J2SCatch)
++                              (with-access::J2SCatch catch (body)
++                                 (set! body (J2SSeq (reset) (statement body)))))
++                           (when (isa? finally J2SBlock)
++                              ;; Restore the incoming result only when
++                              ;; finally itself completes normally.
++                              (let ((saved (gensym '%completion)))
++                                 (set! finally
++                                    (J2SBlock
++                                       (binding saved (J2SUnresolvedRef temp))
++                                       (reset)
++                                       (statement finally)
++                                       (save (J2SUnresolvedRef saved)))))))))
++                  (define (statement n)
++                     (cond
++                        ((isa? n J2SStmtExpr)
++                         (with-access::J2SStmtExpr n (expr) (save expr)))
++                        ((isa? n J2SVarDecls) (declarations n))
++                        ((and (isa? n J2SDeclFun) (eq? scope 'normal))
++                         (set! hoisted (cons (initialize n) hoisted))
++                         (J2SNop))
++                        ((isa? n J2SSeq)
++                         (with-access::J2SSeq n (nodes)
++                            (set! nodes (map statement nodes)))
++                         n)
++                        ((or (isa? n J2SNop) (isa? n J2SThrow)
++                             (isa? n J2SBreak) (isa? n J2SDeclClass)
++                             (and (isa? n J2SDeclFun) (not (eq? scope 'normal)))) n)
++                        ((isa? n J2SIf)
++                         (with-access::J2SIf n (then else)
++                            (set! then (statement then))
++                            (set! else (statement else)))
++                         (J2SSeq (reset) n))
++                        ((isa? n J2SLabel)
++                         (with-access::J2SLabel n (body)
++                            (let ((next (statement body)))
++                               ;; Keep the label attached to the loop.
++                               (if (and (isa? next J2SSeq) (not (eq? next body))
++                                        (with-access::J2SSeq next (nodes)
++                                           (eq? (car (last-pair nodes)) body)))
++                                   (with-access::J2SSeq next (nodes)
++                                      (set-car! (last-pair nodes) n)
++                                      next)
++                                   (begin (set! body next) n)))))
++                        ((isa? n J2SLoop)
++                         (when (and (eq? scope 'normal) (isa? n J2SFor))
++                            (with-access::J2SFor n (init)
++                               (when (isa? init J2SVarDecls)
++                                  (set! init (declarations init)))))
++                         (when (and (eq? scope 'normal) (isa? n J2SForIn))
++                            (with-access::J2SForIn n (lhs)
++                               (when (isa? lhs J2SVarDecls)
++                                  (with-access::J2SVarDecls lhs (decls)
++                                     (unless (j2s-let? (car decls))
++                                        (unless (null? (cdr decls)) (unsupported #f))
++                                        (initialize (car decls))
++                                        (with-access::J2SDecl (car decls) (id)
++                                           (set! lhs (J2SUnresolvedRef id))))))))
++                         (with-access::J2SLoop n (body)
++                            (set! body (statement body)))
++                         (J2SSeq (reset) n))
++                        ((isa? n J2SSwitch)
++                         (with-access::J2SSwitch n (cases)
++                            (for-each (lambda (clause)
++                                         (with-access::J2SCase clause (body)
++                                            (statement body)))
++                               cases))
++                         (J2SSeq (reset) n))
++                        ((isa? n J2STry)
++                         (try-statement n)
++                         (with-access::J2STry n (%info)
++                            (if (eq? %info 'resource-cleanup) n (J2SSeq (reset) n))))
++                        ((isa? n J2SWith)
++                         (with-access::J2SWith n (block)
++                            (set! block (statement block)))
++                         (J2SSeq (reset) n))
++                        (else (unsupported #f))))
++                  (when (and (=fx (config-get conf :scheme-eval-goal 0) 4)
++                             (any (lambda (n) (pair? (field-arguments* n))) nodes))
++                     (conflict))
++                  (let* ((stats (cons (binding temp (J2SUndefined)) (map statement nodes)))
++                         (ret (instantiate::J2SReturn
++                                 (loc loc) (expr (J2SUnresolvedRef temp))))
++                         (worker (instantiate::J2SArrow
++                                    (loc loc) (idthis '%) (name '||)
++                                    (mode scope)
++                                    (body (instantiate::J2SBlock
++                                             (loc loc) (endloc endloc)
++                                             (nodes (append (reverse hoisted) stats (list ret))))))))
++                     ;; Use ordinary AST arguments. Compiler passes
++                     ;; must see the closure, including writes through
++                     ;; captures and lexical uses of new.target.
++                     (J2SHopCall* (J2SHopRef 'js-host-eval-body)
++                        (cons* (J2SNumber (config-get conf :scheme-eval-goal 0)) worker
++                           (if (and frame (or (pair? names) (pair? functions)))
++                               (J2SHopRef (vector-ref frame 2))
++                               (J2SBool #f))
++                           (J2SNumber (length functions))
++                           (map (lambda (id) (J2SString (symbol->string id)))
++                              (append (reverse functions) (reverse names))))))))))))
++
++;; An embedder may supply a compiler for text that is not known at
++;; image creation. Materialize lexical references as accessor closures,
++;; never as eagerly read values. This preserves TDZ and mutable captures.
++(define (dynamic-eval-env loc env mode withs wenvs genv ctx conf)
++   (let* ((endloc loc)
++          (frame (config-get conf :scheme-eval-frame))
++          (outer (if frame (vector-ref frame 0) '()))
++          (locals (if frame (vector-ref frame 1) '()))
++          (dynamic? (and frame (eq? mode 'normal)))
++          (seen '()))
++      (define (get id)
++         (instantiate::J2SArrow
++            (loc loc) (idthis '%) (name '||) (mode mode)
++            (body (J2SBlock (J2SReturn #t (J2SUnresolvedRef id))))))
++      (define (put id)
++         (let* ((value (gensym '%evalValue))
++                (param (J2SParam '(ref) value)))
++            (instantiate::J2SArrow
++               (loc loc) (idthis '%) (name '||) (mode mode)
++               (params (list param))
++               (body (J2SBlock
++                        (J2SReturn #t (J2SAssig
++                              (J2SUnresolvedRef id)
++                              (J2SUnresolvedRef value))))))))
++      (define (capture decl)
++         (with-access::J2SDecl decl (id scope writable)
++            (if (or (memq id seen) (eq? id 'this)
++                    (isa? decl J2SDeclExtern) (eq? scope 'unbound)
++                    (not (symbol? id))
++                    (let ((s (symbol->string id)))
++                       (or (=fx (string-length s) 0)
++                           (memq (string-ref s 0) '(#\% #\! #\#)))))
++                '()
++                (begin
++                   (set! seen (cons id seen))
++                   (list (J2SString (symbol->string id))
++                      (J2SNumber (cond ((memq decl outer) 2)
++                                      ((memq decl locals) 1)
++                                      (else 0)))
++                      (get id)
++                      (if (and writable (not (j2s-const? decl))
++                               (not (and (eq? mode 'strict) (memq id '(eval arguments)))))
++                          (put id) (J2SUndefined)))))))
++      (when dynamic? (eval-variable! frame '%dynamic))
++      (let ((packet (J2SHopCall* (J2SHopRef 'js-host-eval-locals)
++                       (cons* (get 'this)
++                          (if dynamic? (J2SHopRef (vector-ref frame 2)) (J2SUndefined))
++                          (append-map capture env)))))
++         (resolve! packet env mode withs wenvs genv ctx conf))))
++
++(define (resolve-eval! packet env mode withs wenvs genv ctx conf)
++   (with-handler
++      (lambda (e)
++         (if (isa? e &io-parse-error)
++             (with-access::J2SNode packet (loc)
++                (J2SHopCall (J2SHopRef 'js-host-eval-body) (J2SBool #f)))
++             (raise e)))
++      (resolve! packet env mode withs wenvs genv ctx conf)))
++
+ (define-walk-method (resolve! this::J2SCall env mode withs wenvs genv ctx conf)
+    
+    (define (err fun)
+@@ -1587,7 +2040,39 @@
+    (call-default-walker)
+    (with-access::J2SCall this (fun args loc)
+       (cond
+-	 ((not (isa? fun J2SSuper))
++         ((and (config-get conf :scheme-host)
++               (or (and (isa? fun J2SUnresolvedRef)
++                        (with-access::J2SUnresolvedRef fun (id) (eq? id 'eval)))
++                   (and (isa? fun J2SWithRef)
++                        (with-access::J2SWithRef fun (id) (eq? id 'eval)))
++                   (and (isa? fun J2SRef)
++                        (with-access::J2SRef fun (decl)
++                           (with-access::J2SDecl decl (id) (eq? id 'eval))))))
++          (when (pair? args)
++             (let* ((val (script-text (car args) (config-get conf :scheme-eval-inputs) #f))
++                    (active (config-get conf :scheme-active-evals '())))
++                (when (and (string? val) (not (member val active)))
++                   (let* ((inner (cons* :scheme-active-evals (cons val active) conf))
++                          (packet (literal-eval-body val env mode wenvs inner)))
++                      (when (isa? packet J2SCall)
++                         (let* ((resolved (resolve-eval! packet env mode withs wenvs genv ctx inner))
++                                (marker (if (isa? (car args) J2SString)
++                                            resolved
++                                            (J2SHopCall (J2SHopRef 'js-host-eval-source)
++                                               (J2SString val) resolved))))
++                            (set! args (append args (list marker)))))))))
++          (when (and (config-get conf :scheme-component)
++                     (pair? args) (not (isa? (car args) J2SString)))
++             (set! args (append args
++                (list (dynamic-eval-env loc env mode withs wenvs genv ctx conf)))))
++          ;; A local binding named eval can hold the intrinsic. Resolve
++          ;; the binding before evaluating arguments and check identity
++          ;; at the call site just as for a global eval reference.
++          (if (isa? fun J2SRef)
++              (J2SHopCall* (J2SHopRef 'js-host-eval-ref)
++                 (cons* (J2SBool (eq? mode 'strict)) fun (J2SUndefined) args))
++              this))
++         ((not (isa? fun J2SSuper))
+ 	  this)
+ 	 ;; direct calls to super are only permitted from within constructors
+ 	 ((eq? ctx 'plain)

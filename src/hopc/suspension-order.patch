@@ -1,0 +1,306 @@
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -353,13 +353,65 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    cps-fun! ::J2SFun ...                                            */
+ ;*---------------------------------------------------------------------*/
++;; Collect the kinds of cleanup a suspension can cross. A generator
++;; without a source handler, asynchronous steps or pending pattern
++;; bindings can close its own iterators at the native unwind boundary.
++;; Nested functions have independent continuation and cleanup state.
++(define-walk-method (suspension-scopes* this::J2SNode)
++   (call-default-walker))
++
++(define-walk-method (suspension-scopes* this::J2SFun)
++   '())
++
++(define-walk-method (suspension-scopes* this::J2STry)
++   (cons 'try (call-default-walker)))
++
++(define-walk-method (suspension-scopes* this::J2SForIn)
++   (with-access::J2SForIn this (op)
++      (let ((inner (call-default-walker)))
++         (if (eq? op 'await-of) (cons 'async inner) inner))))
++
++(define-walk-method (suspension-scopes* this::J2SYield)
++   (with-access::J2SYield this (generator await)
++      (let ((inner (call-default-walker)))
++         (if (or await generator) (cons 'delegate inner) inner))))
++
++(define-walk-method (suspension-scopes* this::J2SHopRef)
++   (with-access::J2SHopRef this (id)
++      (if (eq? id 'js-host-pattern-open) '(pattern) '())))
++
++(define (suspension-config fun body conf)
++   (with-access::J2SFun fun (host-async)
++      (let ((scopes (suspension-scopes* body)))
++         (config-add (config-add conf :scheme-patterns (memq 'pattern scopes))
++            :scheme-unwind (and (null? scopes) (not host-async))))))
++
++;; A continuation represents a point in the containing function.
++;; Keep the original strictness of assignments across every suspension.
++;; Do not descend into nested user functions with their own directives.
++(define-walk-method (continuation-mode! this::J2SNode mode)
++   (call-default-walker))
++
++(define-walk-method (continuation-mode! this::J2SFun outer)
++   (with-access::J2SFun this (idthis mode body)
++      (when (eq? idthis '%gen)
++         (set! mode outer)
++         (continuation-mode! body outer)))
++   this)
++
+ (define-walk-method (cps-fun! this::J2SFun r::procedure conf)
+    (with-access::J2SFun this (generator body name constrsize loc
+ 				decl params thisp argumentsp %info)
+       (if generator
+ 	  (let ((k (KontStmt kid this #f "J2SFun"))
+-		(ydstar (has-yield*? body)))
++		(ydstar (has-yield*? body))
++                (conf (if (config-get conf :scheme-host)
++                          (suspension-config this body conf)
++                          conf)))
+ 	     (set! body (blockify body (cps body k r '() '() this conf)))
++             (when (config-get conf :scheme-host)
++                (with-access::J2SFun this (mode)
++                   (continuation-mode! body mode)))
+ 	     (let ((temps (delete-duplicates! (collect-temps* this) eq?)))
+ 		;; collect all locals used in the generator
+ 		(for-each (lambda (d)
+@@ -468,6 +520,39 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    cps* ...                                                         */
+ ;*---------------------------------------------------------------------*/
++;; Evaluate the prefix of an expression before transferring control
++;; to a suspension. References, including mutable locals, need to be read
++;; before the yield. Captured values are ordinary Scheme closure slots.
++(define (save-operand expr next)
++   ;; The use pass saw a direct call. Capturing its target before
++   ;; a suspension also requires the first-class function and this ABI.
++   (when (isa? expr J2SRef)
++      (with-access::J2SRef expr (decl)
++         (decl-usage-add! decl 'ref)))
++   (with-access::J2SNode expr (loc)
++      (let ((endloc loc))
++         (cond
++            ((isa? expr J2SArrayAbsent) (next expr))
++            ((isa? expr J2SSpread)
++             (let ((tmp (J2SLetOpt '(ref) (gensym '%items) (J2SArray expr))))
++                (J2SLetBlock (list tmp)
++                   (next (duplicate::J2SSpread expr
++                            (expr (J2SHopCall (J2SHopRef 'js-host-saved-spread)
++                                     (J2SRef tmp))))))))
++            (else
++             (let ((tmp (J2SLetOpt '(ref) (gensym '%operand) expr)))
++                (J2SLetBlock (list tmp) (next (J2SRef tmp)))))))))
++
++(define (save-reference ref next)
++   (if (isa? ref J2SAccess)
++       (with-access::J2SAccess ref (obj field)
++          (save-operand obj
++             (lambda (receiver)
++                (save-operand field
++                   (lambda (key)
++                      (next (dup-access ref receiver key)))))))
++       (next ref)))
++
+ (define (cps*::J2SNode nodes::pair-nil k* r* kbreaks kcontinues fun conf)
+    (assert-kont k* KontExpr* nodes)
+    (let loop ((nodes nodes)
+@@ -476,8 +561,13 @@
+           (kcall k* (reverse! knodes))
+           (cps (car nodes)
+              (KontExpr (lambda (kexpr::J2SExpr)
+-                          (loop (cdr nodes)
+-                             (cons kexpr knodes)))
++                          (define (next arg)
++                             (loop (cdr nodes) (cons arg knodes)))
++                          (if (and (config-get conf :scheme-host)
++                                   (any (lambda (e) (yield-expr? e kbreaks kcontinues))
++                                      (cdr nodes)))
++                              (save-operand kexpr next)
++                              (next kexpr)))
+                 nodes k*)
+              r* kbreaks kcontinues fun conf))))
+ 
+@@ -750,6 +840,30 @@
+ (define-method (cps this::J2SBinary k r kbreaks kcontinues fun conf)
+    (assert-kont k KontExpr this)
+    (with-access::J2SBinary this (lhs rhs loc op)
++      (if (and (config-get conf :scheme-host)
++               (or (memq op '(&& OR*))
++                   (yield-expr? rhs kbreaks kcontinues)))
++          (cps lhs
++             (KontExpr (lambda (left)
++                          (save-operand left
++                             (lambda (saved)
++                                (case op
++                                   ((&& OR OR* ??)
++                                    (cps (case op
++                                            ((&&) (J2SCond saved rhs saved))
++                                            ((??) (J2SCond (J2SBinary/type '== 'bool saved (J2SNull)) rhs saved))
++                                            ((OR*) (J2SCond (J2SBinary/type '=== 'bool saved (J2SUndefined)) rhs saved))
++                                            (else (J2SCond saved saved rhs)))
++                                       k r kbreaks kcontinues fun conf))
++                                   (else
++                                    (cps rhs
++                                       (KontExpr (lambda (right)
++                                                    (kcall k (duplicate::J2SBinary this
++                                                                (lhs saved) (rhs right))))
++                                          this k)
++                                       r kbreaks kcontinues fun conf))))))
++                this k)
++             r kbreaks kcontinues fun conf)
+       (case op
+ 	 ((OR OR*)
+ 	  (cps lhs
+@@ -780,7 +894,7 @@
+ 				this k)
+ 			     r kbreaks kcontinues fun conf))
+ 		this k)
+-	     r kbreaks kcontinues fun conf)))))
++	     r kbreaks kcontinues fun conf))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SSequence ...                                            */
+@@ -805,13 +919,16 @@
+ 	 (else
+ 	  (cps (car exprs)
+ 	     (KontExpr (lambda (kar::J2SExpr)
+-			  (cps (duplicate::J2SSequence this
+-				  (exprs (cdr exprs)))
+-			     (KontExpr (lambda (kdr::J2SExpr)
+-					  (kcall k
+-					     (seqify this kar kdr)))
+-				this k)
+-			     r kbreaks kcontinues fun conf))
++			  (let ((tail (duplicate::J2SSequence this (exprs (cdr exprs)))))
++                             (if (and (config-get conf :scheme-host)
++                                      (yield-expr? tail kbreaks kcontinues))
++                                 (J2SSeq (J2SStmtExpr kar)
++                                    (cps tail k r kbreaks kcontinues fun conf))
++                                 (cps tail
++                                    (KontExpr (lambda (kdr)
++                                                 (kcall k (seqify this kar kdr)))
++                                       this k)
++                                    r kbreaks kcontinues fun conf))))
+ 		this k)
+ 	     r kbreaks kcontinues fun conf)))))
+ 		
+@@ -1531,31 +1648,45 @@
+ (define-method (cps this::J2SAccess k r kbreaks kcontinues fun conf)
+    (assert-kont k KontExpr this)
+    (with-access::J2SAccess this (obj field)
++      (define (access receiver)
++         (cps field
++            (KontExpr (lambda (key) (kcall k (dup-access this receiver key))) this k)
++            r kbreaks kcontinues fun conf))
+       (cps obj
+-	 (KontExpr (lambda (kobj::J2SExpr)
+-		       (cps field
+-			  (KontExpr (lambda (kfield::J2SExpr)
+-				       (kcall k (dup-access this kobj kfield)))
+-			     this k)
+-			  r kbreaks kcontinues fun conf))
+-	    this k)
+-	 r kbreaks kcontinues fun conf)))
++         (KontExpr (lambda (receiver)
++                      (if (and (config-get conf :scheme-host)
++                               (yield-expr? field kbreaks kcontinues))
++                          (save-operand receiver access)
++                          (access receiver))) this k)
++         r kbreaks kcontinues fun conf)))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SAssig ...                                               */
+ ;*---------------------------------------------------------------------*/
+ (define-method (cps this::J2SAssig k r kbreaks kcontinues fun conf)
+    (assert-kont k KontExpr this)
+-   (with-access::J2SAssig this (lhs rhs)
++   (with-access::J2SAssig this (loc lhs rhs)
++      (define (assign ref)
++         (cps rhs
++            (KontExpr (lambda (value) (kcall k (dup-assig this ref value))) this k)
++            r kbreaks kcontinues fun conf))
++      (define (update ref)
++         (if (isa? this J2SAssigOp)
++             (with-access::J2SAssigOp this (op)
++                (save-operand ref
++                   (lambda (old)
++                      (cps rhs
++                         (KontExpr (lambda (value)
++                                      (kcall k (J2SAssig ref (J2SBinary/type op 'any old value)))) this k)
++                         r kbreaks kcontinues fun conf))))
++             (assign ref)))
+       (cps lhs
+-	 (KontExpr (lambda (klhs::J2SExpr)
+-		      (cps rhs
+-			 (KontExpr (lambda (krhs::J2SExpr)
+-				      (kcall k (dup-assig this klhs krhs)))
+-			    this k)
+-			 r kbreaks kcontinues fun conf))
+-	    this k)
+-	 r kbreaks kcontinues fun conf)))
++         (KontExpr (lambda (ref)
++                      (if (and (config-get conf :scheme-host)
++                               (yield-expr? rhs kbreaks kcontinues))
++                          (save-reference ref update)
++                          (assign ref))) this k)
++         r kbreaks kcontinues fun conf)))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SDProducer ...                                           */
+@@ -1577,6 +1708,15 @@
+ (define-method (cps this::J2SCall k r kbreaks kcontinues fun conf)
+    (assert-kont k KontExpr this)
+    (with-access::J2SCall this ((callee fun) args)
++      (define (invoke target receiver)
++         (save-operand target
++            (lambda (proc)
++               (cps* args
++                  (KontExpr* (lambda (values)
++                                (kcall k (duplicate::J2SCall this
++                                            (fun proc) (thisargs (list receiver))
++                                            (args values)))) args k)
++                  r kbreaks kcontinues fun conf))))
+       (cond
+ 	 ((yield-expr? callee kbreaks kcontinues)
+ 	  (cps callee
+@@ -1585,6 +1725,18 @@
+ 			  (cps this k r kbreaks kcontinues fun conf))
+ 		this k)
+ 	     r kbreaks kcontinues fun conf))
++	 ((and (config-get conf :scheme-host)
++               (not (isa? callee J2SHopRef))
++               (not (isa? callee J2SSuper))
++               (any (lambda (e) (yield-expr? e kbreaks kcontinues)) args))
++          (cps-fun! callee r conf)
++          (if (isa? callee J2SAccess)
++              (with-access::J2SAccess callee (obj field)
++                 (save-operand obj
++                    (lambda (receiver)
++                       (invoke (dup-access callee receiver field) receiver))))
++              (with-access::J2SCall this (loc thisargs)
++                 (invoke callee (if (pair? thisargs) (car thisargs) (J2SUndefined))))))
+ 	 ((any (lambda (e) (yield-expr? e kbreaks kcontinues)) args)
+ 	  (cps-fun! callee r conf)
+ 	  (cps* args
+@@ -1612,6 +1764,18 @@
+ 			  (cps this k r kbreaks kcontinues fun conf))
+ 		this k)
+ 	     r kbreaks kcontinues fun conf))
++	 ((and (config-get conf :scheme-host)
++               (not (isa? callee J2SHopRef))
++               (not (isa? callee J2SSuper))
++               (any (lambda (e) (yield-expr? e kbreaks kcontinues)) args))
++          (cps-fun! callee r conf)
++          (save-operand callee
++             (lambda (ctor)
++                (cps* args
++                   (KontExpr* (lambda (values)
++                                 (kcall k (duplicate::J2SNew this
++                                             (clazz ctor) (args values)))) args k)
++                   r kbreaks kcontinues fun conf))))
+ 	 ((any (lambda (e) (yield-expr? e kbreaks kcontinues)) args)
+ 	  (cps-fun! callee r conf)
+ 	  (cps* args

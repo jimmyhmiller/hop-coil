@@ -1,0 +1,66 @@
+--- a/js2scheme/letopt.scm
++++ b/js2scheme/letopt.scm
+@@ -36,6 +36,8 @@
+ 	      (init (default #unspecified)))
+ 
+ 	   (class FunInfo
++              (scope::pair-nil (default '()))
++              (inits (default #f))
+ 	      (used::pair-nil (default '()))))
+    
+    (export j2s-letopt-stage))
+@@ -881,27 +883,34 @@
+ ;*    node-used* ::J2SFun ...                                          */
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (node-used* node::J2SFun decls store initp)
++   ;; The search is relative to the declarations in a particular let
++   ;; block. A result for an outer block (or for one candidate in a
++   ;; used-before-init? check) cannot describe a nested lexical scope.
++   ;; Callers also splice and deduplicate the result destructively.
+    (with-access::J2SFun node (%info body decl)
+-      (if (isa? %info FunInfo)
+-	  (with-access::FunInfo %info (used)
+-	     used)
+-	  (let ((info (instantiate::FunInfo)))
+-	     (set! %info info)
+-	     (let ((bodyused (node-used* body decls #f initp)))
+-		(if store
+-		    (begin
+-		       (with-access::FunInfo info (used)
+-			  (set! used bodyused))
+-		       (when (isa? decl J2SDecl)
+-			  (with-access::J2SDecl decl (%info)
+-			     (if (isa? %info DeclInfo)
+-				 (with-access::DeclInfo %info (used)
+-				    (set! used bodyused))
+-				 (set! %info
+-				    (instantiate::DeclInfo
+-				       (used bodyused)))))))
+-		    (set! %info #f))
+-		bodyused)))))
++      (cond
++         ((and (isa? %info FunInfo)
++               (with-access::FunInfo %info (scope inits)
++                  (and (eq? scope decls) (eq? inits initp))))
++          (with-access::FunInfo %info (used)
++             (append used '())))
++         (else
++          (let ((info (instantiate::FunInfo (scope decls) (inits initp))))
++             (set! %info info)
++             (let ((bodyused (node-used* body decls #f initp)))
++                (if store
++                    (let ((saved (append bodyused '())))
++                       (with-access::FunInfo info (used)
++                          (set! used saved))
++                       (when (isa? decl J2SDecl)
++                          (with-access::J2SDecl decl (%info)
++                             (if (isa? %info DeclInfo)
++                                 (with-access::DeclInfo %info (used)
++                                    (set! used saved))
++                                 (set! %info (instantiate::DeclInfo
++                                                (used saved)))))))
++                    (set! %info #f))
++                bodyused))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    get-used-deps ...                                                */

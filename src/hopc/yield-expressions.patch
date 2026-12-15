@@ -1,0 +1,55 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3171,9 +3171,10 @@
+ 		    #t)))
+ 	 (cond
+ 	    ((or (case (peek-token-type)
+-		    ((EOF ERROR SEMICOLON RPAREN RBRACKET) #t)
++		    ((EOF ERROR SEMICOLON RPAREN RBRACKET RBRACE COMMA :) #t)
+ 		    (else #f))
+-		 (at-new-line-token?))
++            ;; Only the gap immediately after yield is restricted.
++            (and (not gen) (at-new-line-token?)))
+ 	     (instantiate::J2SYield
+ 		(loc loc)
+ 		(generator gen)
+--- a/js2scheme/cps.scm
++++ b/js2scheme/cps.scm
+@@ -1492,6 +1492,37 @@
+ 	     (kcall k this)))))
+ 
+ ;*---------------------------------------------------------------------*/
++;*    cps ::J2STemplate ...                                            */
++;*---------------------------------------------------------------------*/
++(define-method (cps this::J2STemplate k r kbreaks kcontinues fun conf)
++   (with-access::J2STemplate this (loc exprs)
++      ;; Each substitution is converted before the next is evaluated.
++      (let ((parts (map (lambda (part)
++                           (if (isa? part J2SString)
++                               part
++                               (J2SHopCall/type 'string (J2SHopRef 'js-tojsstring)
++                                  part (J2SHopRef '%this))))
++                      exprs)))
++         (cps* parts
++            (KontExpr* (lambda (values)
++                          (kcall k (duplicate::J2STemplate this (exprs values))))
++               parts k)
++            r kbreaks kcontinues fun conf))))
++
++;*---------------------------------------------------------------------*/
++;*    cps ::J2SWith ...                                                */
++;*---------------------------------------------------------------------*/
++(define-method (cps this::J2SWith k r kbreaks kcontinues fun conf)
++   (with-access::J2SWith this (obj block)
++      (cps obj
++         (KontExpr (lambda (value)
++                      (duplicate::J2SWith this
++                         (obj value)
++                         (block (cps block k r kbreaks kcontinues fun conf))))
++            this k)
++         r kbreaks kcontinues fun conf)))
++
++;*---------------------------------------------------------------------*/
+ ;*    cps ::J2SObjInit ...                                             */
+ ;*---------------------------------------------------------------------*/
+ (define-method (cps this::J2SObjInit k r kbreaks kcontinues fun conf)

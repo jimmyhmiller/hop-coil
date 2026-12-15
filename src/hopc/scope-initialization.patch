@@ -1,0 +1,19 @@
+--- a/js2scheme/tyflow.scm
++++ b/js2scheme/tyflow.scm
+@@ -1940,8 +1940,14 @@
+ 	 (trace-item "loc=" loc)
+ 	 (let ((ienv (filter-map (lambda (d::J2SDecl)
+ 				    (with-access::J2SDecl d (vtype)
+-				       (unless (eq? vtype 'unknown)
+-					  (cons d vtype))))
++				       ;; The declaration is itself the source of the
++                                    ;; default type. Don't put a second copy of an
++                                    ;; immutable function's type into every branch.
++                                    (unless (or (eq? vtype 'unknown)
++                                                (and (isa? d J2SDeclFun)
++                                                     (decl-ronly? d)
++                                                     (eq? vtype (env-lookup env d))))
++                                        (cons d vtype))))
+ 			decls)))
+ 	    (multiple-value-bind (_ denv bk)
+ 	       (node-type-seq decls (append ienv env) ctx 'void)

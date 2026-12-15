@@ -1,0 +1,33 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -4453,7 +4451,17 @@
+ 			    (loc loc)
+ 			    (id (gensym '%tmp))
+ 			    (val src))))
+-		(cons decl (destructure/tmp lhs (J2SRef decl) path))))))
++                ;; A nested pattern is itself a producer. Coerce at the
++                ;; pattern boundary, before looking up any computed key.
++                (unless (eq? path '*)
++                   (with-access::J2SDeclInit decl (val)
++                      (set! val (instantiate::J2SDProducer
++                                   (loc loc)
++                                   (size (destructure-count lhs))
++                                   (type (if (isa? lhs J2SArray) 'array 'any))
++                                   (decl decl)
++                                   (expr src)))))
++                (cons decl (destructure/tmp lhs (J2SRef decl) path))))))
+ 
+    (define (destructure lhs src path bind)
+       (cond
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -113,7 +113,8 @@
+       (cond
+ 	 ((null? nodes)
+ 	  (epairify loc
+-	     (return '(js-undefined))))
++            ;; Callers splice the list of expressions into a body.
++            (list (return '(js-undefined)))))
+ 	 ((not (pair? (cdr nodes)))
+ 	  (let ((sexp (j2s-scheme (car nodes) mode return ctx)))
+ 	     (match-case sexp

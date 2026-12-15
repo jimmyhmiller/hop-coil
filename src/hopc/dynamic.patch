@@ -1,0 +1,41 @@
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -735,8 +735,12 @@
+ (define (j2sfun->scheme this::J2SFun tmp tmpm mode return ctx)
+    
+    (define (allocator this::J2SFun)
+-      (with-access::J2SFun this (new-target)
++      (with-access::J2SFun this (new-target ismethodof)
+ 	 (cond
++            ;; A concise object method has no [[Construct]], even
++            ;; though it is emitted through the ordinary function path.
++            ((and (context-get ctx :scheme-host) (eq? ismethodof '__proto__))
++             'js-not-a-constructor-alloc)
+ 	    ((eq? new-target 'not-a-ctor) 'js-not-a-constructor-alloc)
+ 	    ((memq new-target '(global argument)) 'js-object-alloc/new-target)
+ 	    (else 'js-object-alloc-lazy))))
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -1783,12 +1783,16 @@
+ 
+    (define (call-eval-function fun args)
+       ;; http://www.ecma-international.org/ecma-262/5.1/#sec-15.1.2.1.1
+-      `(%js-direct-eval 
+-	  ,(if (null? args)
+-	       '(js-undefined)
+-	       (j2s-scheme (car args) mode return ctx))
+-	  ,(strict-mode? mode)
+-	  %this this %scope))
++      (if (context-get ctx :scheme-host)
++          ;; Evaluate all operands, including any after the source.
++          `(js-host-eval ,(strict-mode? mode)
++              ,@(map (lambda (arg) (j2s-scheme arg mode return ctx)) args))
++          `(%js-direct-eval
++              ,(if (null? args)
++                   '(js-undefined)
++                   (j2s-scheme (car args) mode return ctx))
++              ,(strict-mode? mode)
++              %this this %scope)))
+ 
+    (define (is-eval? fun)
+       (with-access::J2SUnresolvedRef fun (id)

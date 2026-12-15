@@ -1,0 +1,42 @@
+--- a/js2scheme/constant.scm
++++ b/js2scheme/constant.scm
+@@ -364,15 +364,16 @@
+ 	     (J2SNumber/type 'real (op l (fixnum->flonum r))))
+ 	    ((flonum? r)
+ 	     (J2SNumber/type 'real (op (fixnum->flonum l) r)))
+-	    ((and (fixnum? l) (fixnum? l))
+-	     (let ((v (if (or (=fx l 0) (=fx r l))
++	    ((and (fixnum? l) (fixnum? r))
++	     (let ((v (if (or (=fx l 0) (=fx r 0) (=fx r l))
+ 			  (op (fixnum->flonum l) (fixnum->flonum r))
+ 			  (op l r))))
+ 		(cond
+-		   ((not (fixnum? v))
+-		    (if (and (number? v) (zero? v))
+-			(J2SNumber 0)
+-			(J2SNumber/type 'real v)))
++		   ((flonum? v)
++                    ;; ToInt32 erases the sign of -0, which is observable
++                    ;; via division, Object.is and typed array stores.
++                    (J2SNumber/type 'real v))
++                   ((not (fixnum? v)) this)
+ 		   ((and (in-range-53? v) (>=fx (config-get conf :int-size 0) 53))
+ 		    (J2SNumber/type 'integer v))
+ 		   ((in-range-30? v)
+@@ -390,7 +391,15 @@
+    (call-default-walker)
+    (with-access::J2SBinary this (op expr lhs rhs loc type)
+       (cond
+-	 ((and (isa? (unparen lhs) J2SNumber) (isa? (unparen rhs) J2SNumber))
++	 ((and (isa? (unparen lhs) J2SNumber)
++               (with-access::J2SNumber (unparen lhs) (val) (bignum? val)))
++          ;; BigInt operators can throw, including division by 0n.
++          ;; Leave these to the BigInt-aware arithmetic emitter.
++          this)
++         ((and (isa? (unparen rhs) J2SNumber)
++               (with-access::J2SNumber (unparen rhs) (val) (bignum? val)))
++          this)
++         ((and (isa? (unparen lhs) J2SNumber) (isa? (unparen rhs) J2SNumber))
+ 	  (with-access::J2SNumber (unparen lhs) ((lval val))
+ 	     (with-access::J2SNumber (unparen rhs) ((rval val))
+ 		(case op

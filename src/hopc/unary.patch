@@ -1,0 +1,44 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -2868,13 +2868,20 @@
+ 	 ((+ -)
+ 	  (let ((token (consume-any!))
+ 		(expr (unary #f #f)))
+-	     (if (isa? expr J2SNumber)
+-		 (with-access::J2SNumber expr (val)
+-		    (duplicate::J2SNumber expr
+-		       (loc (token-loc token))
+-		       (val (if (eq? (token-type token) '+)
+-				(if (= val 0) 0.0 val)
+-				(if (= val 0) -0.0 (- val))))))
++	     ;; Bigloo's generic negation demotes a small bignum
++             ;; to a fixnum. Keep JS BigInts distinct, including -0n.
++             ;; Unary plus needs the runtime ToNumber check for BigInt.
++             (if (and (isa? expr J2SNumber)
++                      (or (eq? (token-type token) '-)
++                          (with-access::J2SNumber expr (val) (not (bignum? val)))))
++                 (with-access::J2SNumber expr (val)
++                    (duplicate::J2SNumber expr
++                       (loc (token-loc token))
++                       (val (cond
++                               ((eq? (token-type token) '+) val)
++                               ((bignum? val) (negbx val))
++                               ((and (fixnum? val) (=fx val 0)) -0.0)
++                               (else (if (flonum? val) (negfl val) (- val)))))))
+ 		 (instantiate::J2SUnary
+ 		    (loc (token-loc token))
+ 		    (op (token-type token))
+--- a/js2scheme/scheme-ops.scm
++++ b/js2scheme/scheme-ops.scm
+@@ -252,7 +252,10 @@
+ 	     ((type-number? (j2s-type expr))
+ 	      (epairify loc sexp))
+ 	     (else
+-	      (epairify loc `(js-tonumeric ,sexp %this))))))
++	      (epairify loc
++                 (if (context-get ctx :scheme-host)
++                     `(js-tonumber ,sexp %this)
++                     `(js-tonumeric ,sexp %this)))))))
+       ((-)
+        ;; http://www.ecma-international.org/ecma-262/5.1/#sec-11.4.7
+        (let ((sexp (j2s-scheme expr mode return ctx))

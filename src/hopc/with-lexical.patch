@@ -1,0 +1,82 @@
+--- a/js2scheme/symbol.scm
++++ b/js2scheme/symbol.scm
+@@ -634,7 +634,8 @@
+ ;*---------------------------------------------------------------------*/
+ (define (resolve-let! this::J2SBlock env mode withs wenv genv decls ctx conf)
+    (with-access::J2SBlock this (loc endloc nodes)
+-      (let ((nenv (append decls env)))
++      (let ((nenv (append decls env))
++            (wenv (if (pair? withs) (append decls wenv) wenv)))
+ 	 (instantiate::J2SLetBlock
+ 	    (loc loc)
+ 	    (endloc endloc)
+@@ -702,7 +703,7 @@
+    (if (eq? mode 'normal)
+        (with-access::J2SWith this (obj block loc id)
+ 	  (set! obj (resolve! obj env mode withs wenv genv ctx conf))
+-	  (set! block (resolve! block env mode (cons id withs) '() genv ctx conf))
++	  (set! block (resolve! block env mode (cons id withs) (cons id wenv) genv ctx conf))
+ 	  this)
+        (with-access::J2SWith this (loc)
+ 	  (raise
+@@ -723,7 +724,7 @@
+ 	 (when (eq? mode 'strict)
+ 	    (with-access::J2SDecl param (id)
+ 	       (check-strict-mode-eval id "Catch name" loc)))
+-	 (set! body (walk! body nenv mode withs wenv genv ctx conf))))
++	 (set! body (walk! body nenv mode withs (cons param wenv) genv ctx conf))))
+    this)
+ 
+ ;*---------------------------------------------------------------------*/
+@@ -733,14 +734,23 @@
+    (let ((ref (instantiate::J2SRef
+ 		 (loc loc)
+ 		 (decl decl))))
+-      (with-access::J2SDecl decl (id)
+-	 (if (and (pair? withs) (not (find-decl id wenv)))
+-	     (instantiate::J2SWithRef
+-		(loc loc)
+-		(withs withs)
+-		(id id)
+-		(expr ref))
+-	     ref))))
++      ;; Each with contributes its private symbol to the list of
++      ;; intervening bindings. Stop at the exact binding, so an outer
++      ;; object cannot shadow a let between two with statements.
++      (define (visible rest bases)
++         (cond
++            ((or (null? rest) (null? bases) (eq? decl (car rest))) '())
++            ((eq? (car rest) (car bases))
++             (cons (car bases) (visible (cdr rest) (cdr bases))))
++            (else (visible (cdr rest) bases))))
++      (if (null? withs)
++          ref
++          (let ((bases (visible wenv withs)))
++             (if (pair? bases)
++                 (with-access::J2SDecl decl (id)
++                    (instantiate::J2SWithRef
++                       (loc loc) (withs bases) (id id) (expr ref)))
++                 ref)))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    resolve! ::J2SLabel ...                                          */
+@@ -993,12 +1003,13 @@
+ 			   (loc loc)
+ 			   (decl decl))
+ 			(j2sref decl loc withs wenv))))))
+-	    ((pair? withs)
+-	     (instantiate::J2SWithRef
+-		(loc loc)
+-		(withs withs)
+-		(id id)
+-		(expr this)))
++            ;; ResolveThisBinding bypasses object environments.
++            ((and (pair? withs) (not (eq? id 'this)))
++             (instantiate::J2SWithRef
++                (loc loc)
++                (withs withs)
++                (id id)
++                (expr this)))
+ 	    ((find-decl id genv)
+ 	     =>
+ 	     (lambda (decl)

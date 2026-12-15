@@ -1,0 +1,50 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -634,7 +634,7 @@
+       (case (peek-token-type)
+ 	 ((LBRACE) (block))
+ 	 ((var) (var-decl-list #f))
+-	 ((let) (let-decl-list #f))
++	 ((let) (let-statement #f))
+ 	 ((const) (const-decl-list #f))
+ 	 ((SEMICOLON) (empty-statement))
+ 	 ((if) (iff))
+@@ -769,6 +769,20 @@
+ 	       (utype ty)
+ 	       (optional opt)))))
+    
++   ;; In a sloppy statement list or for head, let can start an expression.
++   ;; Only the binding forms introduce lexical declarations.
++   (define (let-statement in-for-init?)
++      (if (and (config-get conf :scheme-host) (eq? current-mode 'normal))
++          (let* ((token (consume-any!))
++                 (decl? (memq (peek-token-type) '(ID let LBRACKET LBRACE))))
++             (token-push-back!
++                (if decl? token (make-token 'ID 'let (token-loc token))))
++             (cond
++                (decl? (let-decl-list in-for-init?))
++                (in-for-init? (expression #t #f))
++                (else (labeled-or-expr))))
++          (let-decl-list in-for-init?)))
++
+    (define (let-decl-list in-for-init?)
+       ;; ES6 let block
+       (decl-list (consume-token! 'let) in-for-init?
+@@ -1155,7 +1169,7 @@
+       (define (init-first-part tok0)
+ 	 (case tok0
+ 	    ((var) (var-decl-list #t))
+-	    ((let) (let-decl-list #t))
++	    ((let) (let-statement #t))
+ 	    ((const) (const-decl-list #t))
+ 	    ((SEMICOLON) #f)
+ 	    (else (expression #t #f))))
+@@ -1363,7 +1377,7 @@
+ 	 (push-open-token (consume-token! 'LPAREN))
+ 	 (let ((expr (expression #f #f)))
+ 	    (pop-open-token (consume-token! 'RPAREN))
+-	    (let ((body (statement)))
++	    (let ((body (single-statement)))
+ 	       (instantiate::J2SWith
+ 		  (loc (token-loc token))
+ 		  (obj expr)

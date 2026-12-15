@@ -1,0 +1,26 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3753,8 +3753,9 @@
+ 	 (find (lambda (prop)
+ 		  (when (isa? prop J2SAccessorPropertyInit)
+ 		     (with-access::J2SAccessorPropertyInit prop ((pname name))
+-			(with-access::J2SString pname (val)
+-			   (string=? val name)))))
++			(and (isa? pname J2SString)
++                             (with-access::J2SString pname (val)
++                                (string=? val name))))))
+ 	    props))
+       
+       (define (property-accessor id tokname name props)
+@@ -3841,6 +3842,11 @@
+ 		      (case (peek-token-type)
+ 			 ((ID RESERVED type get set)
+ 			  (property-accessor (consume-any!) tokname name props))
++                         ((NUMBER OCTALNUMBER)
++                          ;; A literal numeric name has the same ToPropertyKey
++                          ;; semantics as its computed counterpart.
++                          (dynamic-property-accessor (token-loc token)
++                             (property-name #f #f) name props))
+ 			 ((STRING ESTRING OSTRING)
+ 			  (let* ((tok (consume-any!))
+ 				 (id (make-token 'ID

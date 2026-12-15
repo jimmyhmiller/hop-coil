@@ -1,0 +1,154 @@
+--- a/js2scheme/scheme-call.scm
++++ b/js2scheme/scheme-call.scm
+@@ -909,6 +909,20 @@
+ ;*    j2s-scheme ::J2SCall ...                                         */
+ ;*---------------------------------------------------------------------*/
+ (define-method (j2s-scheme this::J2SCall mode return ctx)
++   (let ((result (j2s-scheme-lower-call this mode return ctx)))
++      (if (context-get ctx :scheme-component)
++          (with-access::J2SCall this (loc)
++             (if (and (pair? loc) (pair? (cdr loc)) (pair? (cddr loc))
++                      (integer? (caddr loc)))
++                 (cons* 'js-host-located (caddr loc) result
++                    (if (and (epair? loc) (pair? (cer loc))
++                             (eq? (car (cer loc)) 'scheme-inline))
++                        (cdr (cer loc))
++                        '()))
++                 result))
++          result)))
++
++(define (j2s-scheme-lower-call this::J2SCall mode return ctx)
+    
+    (define (call-profile profid call)
+       (if (and (context-get ctx :profile-call #f) (>=fx profid 0))
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -3535,6 +3535,20 @@
+ ;*    j2s-scheme ::J2SNew ...                                          */
+ ;*---------------------------------------------------------------------*/
+ (define-method (j2s-scheme this::J2SNew mode return ctx)
++   (let ((result (j2s-scheme-lower-new this mode return ctx)))
++      (if (context-get ctx :scheme-component)
++          (with-access::J2SNew this (loc)
++             (if (and (pair? loc) (pair? (cdr loc)) (pair? (cddr loc))
++                      (integer? (caddr loc)))
++                 (cons* 'js-host-located (caddr loc) result
++                    (if (and (epair? loc) (pair? (cer loc))
++                             (eq? (car (cer loc)) 'scheme-inline))
++                        (cdr (cer loc))
++                        '()))
++                 result))
++          result)))
++
++(define (j2s-scheme-lower-new this::J2SNew mode return ctx)
+ 
+    (define (old-new-builtin? clazz builtin)
+       (cond
+--- a/js2scheme/inline-depth.scm
++++ b/js2scheme/inline-depth.scm
+@@ -277,7 +277,7 @@
+ 			 (new-stack (cons fun stack)))
+ 		      (inline! 
+ 			 (inline-stmt->expr loc
+-			    (inline-function-call fun thisargs args loc)
++			    (inline-function-call fun thisargs args loc conf)
+ 			    (function-rutype fun))
+ 			 #t new-limit new-stack pmethods ingen prgm conf))))))
+ 	 (else
+@@ -314,7 +314,44 @@
+ ;*---------------------------------------------------------------------*/
+ ;*    inline-function-call ...                                         */
+ ;*---------------------------------------------------------------------*/
+-(define (inline-function-call val::J2SFun thisargs args::pair-nil loc)
++(define (inline-location loc caller)
++   ;; Keep the location list usable by Hop. Preserve the full outer
++   ;; call chain in the extra field on the copy, never the original.
++   (define (frames p)
++      (if (and (epair? p) (pair? (cer p)) (eq? (car (cer p)) 'scheme-inline))
++          (cdr (cer p))
++          '()))
++   (if (and (pair? (cdr caller)) (pair? (cddr caller))
++            (integer? (caddr caller)))
++       (econs (car loc) (cdr loc)
++          (cons 'scheme-inline
++             (append (frames loc) (cons (caddr caller) (frames caller)))))
++       loc))
++
++(define-walk-method (inline-frames! this::J2SNode caller)
++   (call-default-walker))
++
++(define-walk-method (inline-frames! this::J2SFun caller)
++   ;; A nested closure runs on a different dynamic stack.
++   this)
++
++(define-walk-method (inline-frames! this::J2SCall caller)
++   (call-default-walker)
++   (with-access::J2SCall this (loc)
++      (duplicate::J2SCall this (loc (inline-location loc caller)))))
++
++(define-walk-method (inline-frames! this::J2SNew caller)
++   (call-default-walker)
++   (with-access::J2SNew this (loc)
++      (duplicate::J2SNew this (loc (inline-location loc caller)))))
++
++(define (inline-body body old new loc conf)
++   (let ((copy (j2s-alpha body old new)))
++      (if (config-get conf :scheme-component)
++          (inline-frames! copy loc)
++          copy)))
++
++(define (inline-function-call val::J2SFun thisargs args::pair-nil loc conf)
+    
+    (define (function-call)
+       (with-access::J2SFun val (%info thisp params (floc loc))
+@@ -324,7 +361,7 @@
+ 			     (append thisargs args)
+ 			     (cons (J2SUndefined) args))
+ 			 loc))
+-		(nbody (j2s-alpha body (cons thisp params) vals)))
++		(nbody (inline-body body (cons thisp params) vals loc conf)))
+ 	    (LetBlock floc (filter (lambda (b) (isa? b J2SDecl)) vals)
+ 	       nbody))))
+    
+@@ -332,7 +369,7 @@
+       (with-access::J2SFun val (%info thisp params (floc loc))
+ 	 (let* ((body (funinfo-initial-body %info))
+ 		(vals (inline-args params args loc))
+-		(nbody (j2s-alpha body params vals)))
++		(nbody (inline-body body params vals loc conf)))
+ 	    (LetBlock floc (filter (lambda (b) (isa? b J2SDecl)) vals)
+ 	       nbody))))
+    
+@@ -430,8 +467,8 @@
+ 				       (filter (lambda (b) (isa? b J2SDecl)) vals))
+ 			(J2SMetaInl (cons val stack)
+ 			   (config-get conf :optim 0)
+-			   (j2s-alpha body
+-			      (cons thisp params) (cons ndecl vals))))))))))
++			   (inline-body body
++			      (cons thisp params) (cons ndecl vals) loc conf)))))))))
+ 
+    (define (inline-object-method obj::J2SRef field callee args cache loc kont)
+       (let ((val (protoinfo-method callee)))
+@@ -442,8 +479,8 @@
+ 		     (LetBlock floc (filter (lambda (b) (isa? b J2SDecl)) vals)
+ 			(J2SMetaInl (cons val stack)
+ 			   (config-get conf :optim 0)
+-			   (j2s-alpha body
+-			      (cons thisp params) (cons decl vals))))))))))
++			   (inline-body body
++			      (cons thisp params) (cons decl vals) loc conf)))))))))
+ 
+    (define (inline-expr-method obj::J2SExpr field callee args cache loc kont)
+       (let ((val (protoinfo-method callee)))
+@@ -454,8 +491,8 @@
+ 		  (LetBlock floc (cons decl (filter (lambda (b) (isa? b J2SDecl)) vals))
+ 		     (J2SMetaInl (cons val stack)
+ 			(config-get conf :optim 0)
+-			(j2s-alpha body
+-			   (cons thisp params) (cons decl vals)))))))))
++			(inline-body body
++			   (cons thisp params) (cons decl vals) loc conf))))))))
+ 
+    (define (inline-method obj field callee args cache loc kont)
+       (cond

@@ -1,0 +1,17 @@
+--- a/js2scheme/newtarget.scm
++++ b/js2scheme/newtarget.scm
+@@ -71,8 +71,12 @@
+ ;*---------------------------------------------------------------------*/
+ (define-walk-method (newtarget! this::J2SFun fun)
+    (with-access::J2SFun this (body new-target)
+-      (when (eq? new-target 'unknown)
+-	 (set! body (newtarget! body this)))
++      (case new-target
++         ((unknown) (set! body (newtarget! body this)))
++         ;; A method has no [[Construct]]. Its own new.target is
++         ;; undefined, including in arrows. Nested ordinary functions
++         ;; still require independent new.target analysis.
++         ((not-a-ctor) (set! body (newtarget! body #f))))
+       this))
+ 
+ ;*---------------------------------------------------------------------*/

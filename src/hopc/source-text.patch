@@ -1,0 +1,14 @@
+--- a/js2scheme/scheme-fun.scm
++++ b/js2scheme/scheme-fun.scm
+@@ -798,7 +798,10 @@
+ 		      %this
+ 		      ,(or tmp
+ 			   (jsfun->lambda this mode return ctx #f))
+-		      ,arity)))
++		      ,arity
++                      ,@(if (context-get ctx :scheme-host)
++                            (list (j2s-function-info this '=> loc ctx))
++                            '()))))
+ 	       ((and (or src prototype __proto__ method
+ 			 (memq new-target '(global argument)))
+ 		     (memq mode '(strict hopscript))

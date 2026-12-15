@@ -1,0 +1,23 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3148,11 +3148,15 @@
+ 		 (reverse! rev-args))
+ 		((COMMA)
+ 		 (let ((tok (consume-any!)))
+-		    (let ((arg (if (eq? (peek-token-type) 'RPAREN)
+-				   (instantiate::J2SUndefined
+-				      (loc (token-loc tok)))
+-				   (assig-expr #f #f #t))))
+-		       (loop (cons arg rev-args)))))
++		    (cond
++		       ((not (eq? (peek-token-type) 'RPAREN))
++		        (loop (cons (assig-expr #f #f #t) rev-args)))
++		       ((config-get conf :scheme-host)
++		        (loop rev-args))
++		       (else
++		        (loop (cons (instantiate::J2SUndefined
++			               (loc (token-loc tok)))
++			         rev-args))))))
+ 		((EOF)
+ 		 (parse-eof-error (peek-token)))
+ 		(else

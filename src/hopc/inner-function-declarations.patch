@@ -1,0 +1,40 @@
+--- a/js2scheme/scheme.scm
++++ b/js2scheme/scheme.scm
+@@ -1130,15 +1130,25 @@
+ 	  ;; inner letblock, create a let block
+ 	  (let* ((ds (append-map (lambda (d)
+ 				    (cond
+-				       ((or (j2s-let-opt? d) (j2s-let-class? d))
++				       ((or (j2s-let-opt? d) (j2s-let-class? d)
++                                            ;; CPS splits hoisted functions across a yield
++                                            ;; into a local var and a later initializer.
++                                            (and (context-get ctx :scheme-host)
++                                                 (isa? d J2SDeclInit)
++                                                 (with-access::J2SDecl d (binder scope)
++                                                    (and (eq? binder 'var)
++                                                         (eq? scope 'kont)))))
+ 					(j2s-let-decl-inner d
+ 					   mode return ctx
+ 					   (null? (cdr decls))
+ 					   (not rec)))
+ 				       ((isa? d J2SDeclFun)
+ 					(with-access::J2SDeclFun d (binder)
+-					   (if (memq binder '(let let-opt))
+-					       (j2s-let-decl-inner d
++					   ;; A hoisted function inside a resumed generator is
++                                           ;; still a local binding. The top-level emitter returns
++                                           ;; (begin (define ...) ...), not a binding list.
++                                           (if (or (context-get ctx :scheme-host) (memq binder '(let let-opt)))
++                                               (j2s-let-decl-inner d
+ 						  mode return ctx
+ 						  (null? (cdr decls))
+ 						  (not rec))
+@@ -1148,6 +1158,8 @@
+ 			decls))
+ 		 (body (j2s-nodes* loc nodes mode return ctx))
+ 		 (rec (or rec
++                          (and (context-get ctx :scheme-host)
++                               (any (lambda (d) (isa? d J2SDeclFun)) decls))
+ 			  (any (lambda (d)
+ 				  (when (isa? d J2SDeclFun)
+ 				     (with-access::J2SDeclFun d (val)

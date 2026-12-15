@@ -1,0 +1,11 @@
+--- a/js2scheme/parser.scm
++++ b/js2scheme/parser.scm
+@@ -3367,7 +3367,7 @@
+ 	     (let* ((token (consume-any!))
+ 		    (loc (token-loc token))
+ 		    (t (peek-token-type)))
+-		(when (or (memq t '(ID RESERVED type))
++		(when (or (memq t '(ID RESERVED type SHARPID))
+ 			  (j2s-reserved-id? t))
+ 		   (token-push-back! (make-token 'DOT "." loc)))
+ 		(loop (J2SUnary '?. expr))))

@@ -1,0 +1,75 @@
+--- a/js2scheme/alpha.scm
++++ b/js2scheme/alpha.scm
+@@ -565,39 +565,44 @@
+ ;*---------------------------------------------------------------------*/
+ (define-method (alpha this::J2SLetBlock)
+    (with-access::J2SLetBlock this (decls nodes)
+-      (let ((ndecls (map j2sdecl-duplicate decls)))
+-	 (for-each (lambda (d)
+-		      (when (isa? d J2SDeclInit)
+-			 (with-access::J2SDeclInit d (val)
+-			    (set! val (j2s-alpha val decls ndecls)))))
+-	    ndecls)
+-	 (duplicate::J2SLetBlock this
+-	    (decls ndecls)
+-	    (nodes (map (lambda (n) (j2s-alpha n decls ndecls)) nodes))))))
++      ;; letfusion may leave function-scoped declarations in the
++      ;; statement sequence. As in J2SSeq, alpha-convert those together
++      ;; with the lexical declarations. Keep their initializer order.
++      (let* ((locals (filter (lambda (n)
++                                (and (isa? n J2SDecl) (not (memq n decls))))
++                        nodes))
++             (bindings (append decls locals))
++             (ndecls (map j2sdecl-duplicate decls))
++             (copies (append ndecls (map j2sdecl-duplicate locals))))
++         (for-each (lambda (d)
++                      (when (isa? d J2SDeclInit)
++                         (with-access::J2SDeclInit d (val)
++                            (set! val (j2s-alpha val bindings copies)))))
++            ndecls)
++         (duplicate::J2SLetBlock this
++            (decls ndecls)
++            (nodes (map (lambda (n) (j2s-alpha n bindings copies)) nodes))))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    alpha ::J2SClass ...                                             */
+ ;*---------------------------------------------------------------------*/
+ (define-method (alpha this::J2SClass)
+-   (with-access::J2SClass this (decl name elements super)
+-      (when decl
+-	 (with-access::J2SDecl decl (%info)
+-	    (when (isa? %info AlphaInfo)
+-	       (with-access::AlphaInfo %info (new)
+-		  (when (isa? new J2SDecl)
+-		     (set! decl new))))))
+-      (set! super (alpha super))
+-      (set! elements (map alpha elements))
+-      this))
+-
+-;*---------------------------------------------------------------------*/
+-;*    alpha ::J2SClassElement ...                                      */
+-;*---------------------------------------------------------------------*/
+-(define-method (alpha this::J2SClassElement)
+-   (with-access::J2SClassElement this (prop)
+-      ;; cannot create new class element because of private@J2SString
+-      (set! prop (alpha prop))
+-      this))
++   ;; Inlining may discard its candidate *after* alpha conversion. Never
++   ;; mutate the original class's lexical references in the trial copy.
++   ;; The ordinary AST copier shares nontraversed private-name identities.
++   (let ((copy (call-next-method)))
++      (with-access::J2SClass copy (decl elements)
++         (when decl
++            (with-access::J2SDecl decl (%info)
++               (when (isa? %info AlphaInfo)
++                  (with-access::AlphaInfo %info (new)
++                     (when (isa? new J2SDecl)
++                        (set! decl new))))))
++         (for-each (lambda (element)
++                      (with-access::J2SClassElement element (clazz)
++                         (set! clazz copy)))
++            elements))
++      copy))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    alpha ::J2SKont ...                                              */

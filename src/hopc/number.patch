@@ -1,0 +1,18 @@
+diff --git a/hopscript/bigint.scm b/hopscript/bigint.scm
+index fe6af2d..e6a3d56 100644
+--- a/hopscript/bigint.scm
++++ b/hopscript/bigint.scm
+@@ -179,7 +179,12 @@
+ ;*    js-bigint->number ...                                            */
+ ;*---------------------------------------------------------------------*/
+ (define-inline (js-bigint->number n)
+-   (overflowfx (bignum->fixnum n)))
++   ;; Generic Bigloo returns zero on fixnum overflow. Preserve all
++   ;; digits until conversion to the nearest binary64 value.
++   (let ((small (bignum->fixnum n)))
++      (if (=bx n (fixnum->bignum small))
++          (overflowfx small)
++          (string->real (bignum->string n)))))
+ 
+ ;*---------------------------------------------------------------------*/
+ ;*    init-builtin-bigint-prototype! ...                               */

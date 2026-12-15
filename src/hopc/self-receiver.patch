@@ -1,0 +1,19 @@
+--- a/js2scheme/unthis.scm
++++ b/js2scheme/unthis.scm
+@@ -60,8 +60,14 @@
+    (call-default-walker)
+    (with-access::J2SDeclInit this (val)
+       (when (and (decl-ronly? this) (isa? val J2SFun) (not (isa? val J2SSvc)))
+-	 (with-access::J2SFun val (generator idthis thisp)
+-	    (when (and (not generator) (decl-usage-strict? this '(init call)))
++         (with-access::J2SFun val (generator idthis thisp decl)
++            ;; The outer alias of a named function can be call-only
++            ;; while the inner binding is passed to an unknown callee.
++            ;; Its closure must still accept a receiver in that case.
++            (when (and (not generator) (decl-usage-strict? this '(init call))
++                       (or (not (isa? decl J2SDecl))
++                           (eq? this decl)
++                           (decl-usage-strict? decl '(init call))))
+ 	       (when (isa? thisp J2SDecl)
+ 		  (with-access::J2SDecl thisp (usecnt)
+ 		     (when (=fx usecnt 0)
