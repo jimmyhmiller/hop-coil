@@ -42,7 +42,7 @@ function ranges(tree,text) {
 
 function index(text,records) {
     if(!records) {
-        const {parse}=require(require('node:path').resolve(__dirname,'../../../out/js/apps/node_modules/acorn'));
+        const {parse}=require('acorn');
         const parseAs=sourceType=>parse(text,{ecmaVersion:'latest',sourceType});
         let tree;
         try { tree=parseAs('script'); }

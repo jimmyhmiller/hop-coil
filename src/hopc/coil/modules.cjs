@@ -7,7 +7,7 @@ const path=require('node:path');
 const {pathToFileURL,fileURLToPath}=require('node:url');
 const {spawnSync}=require('node:child_process');
 const root=path.resolve(__dirname,'../../..');
-const {parse,tokenizer}=require(path.join(root,'out/js/apps/node_modules/acorn'));
+const {parse,tokenizer}=require('acorn');
 const {ranges}=require('./function-text.cjs');
 const name=node=>node.type==='Identifier'?node.name:node.value;
 function bound(pattern,declare) {

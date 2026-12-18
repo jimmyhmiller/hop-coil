@@ -21,7 +21,7 @@ LIB = HOP / "lib/hop/3.7.0"
 def benchmarks():
     # The upstream aggregate has a duplicated proxy and an unexpanded CLASS name.
     groups = dict(re.findall(r'^BENCHMARKS_(\w+)="([^"]*)"', (SUITE / "BENCHMARKS.sh").read_text(), re.M))
-    yield ROOT / "bench/js/squares.js"
+    yield Path(os.environ.get("COIL_JS", ROOT.parent / "coil-js")).resolve() / "bench/js/squares.js"
     names = "OCTANE SUNSPIDER JETSTREAM SHOOTOUT BGLSTONE MICRO PROXY OTHER CLASS".split()
     yield from dict.fromkeys(SUITE / f for name in names for f in groups[name].split())
 

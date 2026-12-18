@@ -3,6 +3,7 @@
 set -eu
 root=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 hop="$root/out/js/hop"
+export COIL_JS=${COIL_JS:-"$root/../coil-js"}
 emit=false
 if [ "${1-}" = --emit-scheme ]; then
   emit=true
@@ -66,5 +67,5 @@ fi
 if "$emit"; then
   cp "$tmp/program.scm" "$3"
 else
-  "$root/scheme-aot" --with-js-runtime "$tmp/program.scm" -o "$3"
+  "$COIL_JS/scheme-aot" --with-js-runtime "$tmp/program.scm" -o "$3"
 fi

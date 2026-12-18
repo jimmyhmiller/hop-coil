@@ -5,7 +5,8 @@
 const rewriteChildren=require('./rewrite.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
-const ops = new Map([...fs.readFileSync(path.join(__dirname, 'ops.def'), 'utf8')
+const runtime = process.env.COIL_JS || path.resolve(__dirname, '../../../../coil-js');
+const ops = new Map([...fs.readFileSync(path.join(runtime, 'src/runtime/ops.def'), 'utf8')
     .matchAll(/^OP\((\w+)\)/gm)].map((m,i) => [m[1], i]));
 // In a static bundle the first unit installs the JS realm. Later units
 // only register code in that realm. Do not drain jobs between components.

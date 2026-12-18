@@ -3,7 +3,7 @@
 'use strict';
 const fs=require('node:fs');
 const path=require('node:path');
-const {parse}=require(path.resolve(__dirname,'../../../out/js/apps/node_modules/acorn'));
+const {parse}=require('acorn');
 // A closed AOT script can keep its top-level bindings private when
 // there is no way to reach the global object. A sloppy ordinary call
 // may supply that object as this. Arrow functions inherit this, even

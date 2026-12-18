@@ -1,0 +1,7 @@
+{
+  "name": "hop-coil",
+  "private": true,
+  "dependencies": {
+    "acorn": "8.19.2"
+  }
+}

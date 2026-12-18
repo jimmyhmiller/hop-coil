@@ -16,7 +16,7 @@ check tests/hop-fast.js
 for rewrite in dense-fold iterator-fold slot-loop recurrence; do
     grep -qx "hop-fast $rewrite" "$work/build"
 done
-check bench/js/squares.js
+check "${COIL_JS:-../coil-js}/bench/js/squares.js"
 grep -qx 'hop-fast dense-fold' "$work/build"
 check tests/hop-iterator.js
 grep -qx 'hop-fast invariant-fold' "$work/build"

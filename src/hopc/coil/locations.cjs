@@ -107,7 +107,7 @@ function annotate(form,points) {
         // same compiled source under multiple filenames and line offsets.
         const text=form[1]?.[1]?.s;
         if(typeof text==='string') {
-            const {parse}=require(require('node:path').resolve(__dirname,'../../../out/js/apps/node_modules/acorn'));
+            const {parse}=require('acorn');
             let tree;
             try { tree=parse(text,{ecmaVersion:'latest',allowHashBang:true}); }
             catch(e) { if(!(e instanceof SyntaxError)) throw e; }

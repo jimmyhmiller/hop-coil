@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 make -s js-aot
 work=$(mktemp -d "${TMPDIR:-/tmp}/hop-coil-test.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-for file in tests/hop-coil/*.js; do
+for file in "${COIL_JS:-../coil-js}"/tests/shared/*.js; do
     echo "Checking $file"
     node "$file" > "$work/expected"
     if [[ $file == */derived-fields.js || $file == */recursive-method.js || $file == */descriptor-cache.js || $file == */spread-cache.js || $file == */initial-fields.js || $file == */recursive-projections.js || $file == */packed-scans.js || $file == */callback-ranges.js || $file == */string-cursors.js || $file == */index-tables.js || $file == */selector-ordering.js || $file == */map-hits.js || $file == */math-methods.js || $file == */dense-stores.js || $file == */gather-loops.js || $file == */capture-lengths.js || $file == */string-array-loops.js || $file == */record-spread.js || $file == */tuple-patterns.js || $file == */local-records.js || $file == */columns.js || $file == */loop-reductions.js || $file == */getter-guards.js || $file == */append-loops.js || $file == */lexical-eval.js || $file == */array-from.js || $file == */ordering.js || $file == */scalar-loops.js || $file == */typed-visits.js || $file == */integer-views.js || $file == */typed-loops.js || $file == */source-factories.js || $file == */parse-integer.js || $file == */factory-calls.js || $file == */deletion.js || $file == */numeric.js || $file == */integers.js || $file == */integer-nests.js || $file == */field-units.js ||

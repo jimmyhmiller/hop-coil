@@ -436,7 +436,7 @@ module.exports=function sources(body,find,input,component) {
                 candidates.push({type,params:'',body:''});
     }
     if(!candidates.length) return;
-    const {parse}=require(path.join(root,'out/js/apps/node_modules/acorn'));
+    const {parse}=require('acorn');
     const table=[],code=[];
     for(const candidate of candidates) {
         const result=factory(candidate,parse);
@@ -466,7 +466,7 @@ module.exports=function sources(body,find,input,component) {
 };
 
 module.exports.evalIndex=function evalIndex(body,strict,goal=0,privateContext=false) {
-    const {Parser}=require(path.join(root,'out/js/apps/node_modules/acorn'));
+    const {Parser}=require('acorn');
     // Eval still uses the Script grammar. Only the immediate enclosing
     // this environment can add permission for new.target, super.x and
     // super(). An ordinary nested function starts a new environment.

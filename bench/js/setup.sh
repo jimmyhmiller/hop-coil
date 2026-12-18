@@ -44,5 +44,5 @@ make -j6 -C http build
 # Darwin requires the HTTP symbols to be resolved when linking the runtime.
 make -j6 nodejs LDHOPOPTS=-lhttp_s_mt-3.7.0
 cp js2scheme/ast.scm "$ast_stamp"
-make -C "$root" build/hop-optimize
-"$root/bench/js/apps/setup.sh"
+make -C "$root" build/hop-optimize build/read-hop
+npm ci --prefix "$root" --ignore-scripts --no-audit --no-fund
